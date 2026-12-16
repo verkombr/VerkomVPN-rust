@@ -19,11 +19,14 @@ mod theme;
 mod tray;
 
 use iced::alignment::Vertical;
-use iced::widget::{checkbox, column, container, scrollable, space, text, text_input, MouseArea};
+use iced::widget::{
+    checkbox, column, combo_box, container, scrollable, space, text, text_input, tooltip, MouseArea,
+};
 use iced::window;
 use iced::{border, Alignment, Background, Color, Element, Font, Length, Size, Subscription, Task};
 
 use state::{AppState, Message};
+use verkomvpn_core::engine_label;
 
 fn main() -> iced::Result {
     // `--version` sai antes de abrir qualquer janela
@@ -245,11 +248,318 @@ fn profile_row<'a>(state: &'a AppState, name: String) -> Element<'a, Message> {
     }
 }
 
+/// Botao rotulado pequeno (Python: classes `small`/`small-danger` +
+/// tooltip). Sem `msg` = desativado (Python `set_sensitive(false)`).
+fn tiny_button<'a>(
+    dark: bool,
+    label: &'a str,
+    bg_key: &str,
+    fg_key: &str,
+    tip: &'a str,
+    msg: Option<Message>,
+) -> Element<'a, Message> {
+    let (fgc, bgc) = match msg {
+        Some(_) => (pal(dark, fg_key), pal(dark, bg_key)),
+        None => (pal(dark, "faint"), pal(dark, "card")),
+    };
+    let el = container(text(label).size(13).color(fgc))
+        .padding([5, 12])
+        .style(move |_| iced::widget::container::Style {
+            background: Some(Background::Color(bgc)),
+            border: border::rounded(8).color(pal(dark, "border")),
+            ..Default::default()
+        });
+    let el = match msg {
+        Some(m) => MouseArea::new(el).on_press(m),
+        None => MouseArea::new(el), // desativado: sem acao
+    };
+    tooltip(el, text(tip).size(12), iced::widget::tooltip::Position::Top).into()
+}
+
+/// Botao de icone das linhas de link (Python: `icon-btn` + tooltip).
+/// Sem `msg` = desativado (Python `set_sensitive(false)`).
+fn icon_button<'a>(
+    dark: bool,
+    glyph: &'a str,
+    tip: &'a str,
+    msg: Option<Message>,
+) -> Element<'a, Message> {
+    let (fgc, bgc) = match msg {
+        Some(_) => (pal(dark, "text"), pal(dark, "hover")),
+        None => (pal(dark, "faint"), pal(dark, "card")),
+    };
+    let el = container(text(glyph).size(14).color(fgc))
+        .padding([4, 8])
+        .style(move |_| iced::widget::container::Style {
+            background: Some(Background::Color(bgc)),
+            border: border::rounded(6).color(pal(dark, "border")),
+            ..Default::default()
+        });
+    let el = match msg {
+        Some(m) => MouseArea::new(el).on_press(m),
+        None => MouseArea::new(el), // desativado: sem acao
+    };
+    tooltip(el, text(tip).size(12), iced::widget::tooltip::Position::Top).into()
+}
+
+/// Editor de conexao (Python `_edit_profile`): modal que ocupa a
+/// janela — nome/usuario/senha/motor + links Principal/Reserva com
+/// ↑/↓/✕ e o checkbox persistente. "Salvar" valida no estado.
+fn editor_view<'a>(state: &'a AppState) -> Element<'a, Message> {
+    let dark = state.dark();
+    let e = state
+        .editor
+        .as_ref()
+        .expect("a view so' e montada com o editor aberto");
+    let title = if e.existing.is_some() {
+        "Editar conexão"
+    } else {
+        "Nova conexão"
+    };
+
+    // motor: o dropdown mostra os ROTULOS (Python `ENGINE_LABELS`); o
+    // estado grava o nome do motor (`ENGINES`)
+    let engine_options = state.engine_options();
+    // o perfil guarda o NOME do motor; o dropdown mostra o rotulo
+    let engine_selected = e
+        .engine
+        .as_deref()
+        .map(|e| engine_label(e).to_string())
+        .unwrap_or_else(|| engine_options[0].clone());
+
+    let card1 = iced::widget::column![
+        iced::widget::row![
+            text("Nome").size(13).color(pal(dark, "muted")),
+            text_input("ex.: Prefeitura de Exemplo", &e.name)
+                .on_input(Message::EditorName)
+                .padding(8)
+                .width(Length::Fill)
+        ]
+        .spacing(12)
+        .align_y(Vertical::Center),
+        iced::widget::row![
+            text("Usuário").size(13).color(pal(dark, "muted")),
+            text_input("usuário da VPN", &e.user)
+                .on_input(Message::EditorUser)
+                .padding(8)
+                .width(Length::Fill)
+        ]
+        .spacing(12)
+        .align_y(Vertical::Center),
+        iced::widget::row![
+            text("Senha").size(13).color(pal(dark, "muted")),
+            text_input("em branco: perguntar ao conectar", &e.pw)
+                .secure(true)
+                .on_input(Message::EditorPw)
+                .padding(8)
+                .width(Length::Fill)
+        ]
+        .spacing(12)
+        .align_y(Vertical::Center),
+        iced::widget::row![
+            text("Motor").size(13).color(pal(dark, "muted")),
+            // 0.14: o combo_box e' stateful — as opcoes sao gravadas no
+            // `engine_box` quando o editor abre (state.rs)
+            combo_box(
+                &state.engine_box,
+                "Motor",
+                Some(&engine_selected),
+                Message::EditorEngine
+            )
+            .padding(8)
+            .width(Length::Fill)
+        ]
+        .spacing(12)
+        .align_y(Vertical::Center),
+    ]
+    .spacing(8);
+
+    // links (Python `c2`): badge Principal/Reserva, host, porta, ↑ ↓ ✕
+    let mut link_rows: Vec<Element<'a, Message>> = Vec::new();
+    for (i, r) in e.rows.iter().enumerate() {
+        let badge = if i == 0 {
+            "Principal".to_string()
+        } else {
+            format!("Reserva {i}")
+        };
+        link_rows.push(
+            iced::widget::row![
+                text(badge)
+                    .size(12)
+                    .color(pal(dark, if i == 0 { "text" } else { "muted" }))
+                    .width(Length::Fixed(68.0)),
+                text_input("vpn.cliente.com.br ou 203.0.113.10", &r.host)
+                    .on_input(move |t| Message::EditorRowHost(i, t))
+                    .on_submit(Message::EditorRowEnter(i))
+                    .padding(8)
+                    .width(Length::Fill),
+                text(":").size(13).color(pal(dark, "muted")),
+                text_input("443", &r.port)
+                    .on_input(move |t| Message::EditorRowPort(i, t))
+                    .padding([8, 6])
+                    .width(Length::Fixed(52.0)),
+                icon_button(
+                    dark,
+                    "↑",
+                    "Tentar antes",
+                    (i > 0).then(|| Message::EditorRowMove(i, -1))
+                ),
+                icon_button(
+                    dark,
+                    "↓",
+                    "Tentar depois",
+                    (i + 1 < e.rows.len()).then(|| Message::EditorRowMove(i, 1))
+                ),
+                icon_button(
+                    dark,
+                    "✕",
+                    "Remover este link",
+                    Some(Message::EditorRowRemove(i))
+                )
+            ]
+            .spacing(6)
+            .into(),
+        );
+    }
+    let add_btn = {
+        let (fgc, bgc) = if e.rows.len() < 10 {
+            (pal(dark, "text"), pal(dark, "hover"))
+        } else {
+            (pal(dark, "faint"), pal(dark, "card"))
+        };
+        let el = container(text("＋ Adicionar link de reserva").size(13).color(fgc))
+            .padding([6, 14])
+            .style(move |_| iced::widget::container::Style {
+                background: Some(Background::Color(bgc)),
+                border: border::rounded(8).color(pal(dark, "border")),
+                ..Default::default()
+            });
+        let el = if e.rows.len() < 10 {
+            MouseArea::new(el).on_press(Message::EditorRowAdd)
+        } else {
+            MouseArea::new(el) // desativado: 10 links (Python)
+        };
+        iced::widget::row![el]
+    };
+    let card2 = iced::widget::column![
+        text("Links (servidores)").size(16),
+        text("O app tenta um link por vez, de cima para baixo, e usa o primeiro que responder. A senha só é enviada ao link que respondeu.")
+            .size(12)
+            .color(pal(dark, "muted"))
+            .width(Length::Fill),
+        column(link_rows).spacing(6),
+        add_btn,
+        checkbox(e.persist)
+            .label("Reconectar se a conexão cair (persistente)")
+            .on_toggle(Message::EditorPersist),
+    ]
+    .spacing(8);
+
+    let mut col = iced::widget::column![
+        text(title).size(18),
+        card(card1, dark),
+        card(card2, dark),
+        iced::widget::row![
+            space::Space::new(),
+            small_button(
+                "Cancelar",
+                pal(dark, "hover"),
+                pal(dark, "text"),
+                pal(dark, "border"),
+                Message::EditorCancel
+            ),
+            small_button(
+                "Salvar",
+                pal(dark, "brand"),
+                Color::WHITE,
+                pal(dark, "brand"),
+                Message::EditorSave
+            ),
+        ]
+        .spacing(8),
+    ]
+    .spacing(12)
+    .width(Length::Fill)
+    .padding(iced::Padding {
+        top: 14.0,
+        right: 16.0,
+        bottom: 14.0,
+        left: 16.0,
+    });
+    if let Some(err) = &e.error {
+        col = col.push(
+            text(err)
+                .size(13)
+                .color(pal(dark, "danger_fg"))
+                .width(Length::Fill),
+        );
+    }
+    container(scrollable(col))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+/// Dialogo de exclusao (Python `AlertDialog`): "Excluir a conexão “X”?"
+/// com Cancelar/Excluir, o Cancelar primeiro (padrao do Python).
+fn delete_view<'a>(state: &'a AppState, name: &'a str) -> Element<'a, Message> {
+    let dark = state.dark();
+    container(
+        iced::widget::column![
+            space::Space::new(),
+            card(
+                iced::widget::column![
+                    text(format!("Excluir a conexão “{name}”?"))
+                        .size(15)
+                        .width(Length::Fill),
+                    space::Space::new().height(10),
+                    iced::widget::row![
+                        space::Space::new(),
+                        small_button(
+                            "Cancelar",
+                            pal(dark, "hover"),
+                            pal(dark, "text"),
+                            pal(dark, "border"),
+                            Message::EditorCancel
+                        ),
+                        small_button(
+                            "Excluir",
+                            pal(dark, "danger_bg"),
+                            pal(dark, "danger_fg"),
+                            pal(dark, "danger_border"),
+                            Message::DeleteConfirmed(true)
+                        ),
+                    ]
+                    .spacing(8),
+                ]
+                .spacing(0),
+                dark,
+            ),
+            space::Space::new(),
+        ]
+        .width(Length::Fill)
+        .spacing(0),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center)
+    .into()
+}
+
 /// Janela principal, na mesma ordem do Python (`_build_ui`):
 /// cabecalho (titulo + selo), dialogos (token/certificado), cartao
 /// "Conexões" (busca + lista de duas linhas), cartao de acesso
 /// (usuario/senha/opcoes/botao/status) e o log da conexao.
+/// Editor e exclusao sao modais (Python `modal=True`/`AlertDialog`):
+/// quando abertos, ocupam a janela sozinhos.
 fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
+    if state.editor.is_some() {
+        return editor_view(state);
+    }
+    if let Some(name) = &state.delete_confirm {
+        return delete_view(state, name);
+    }
     let dark = state.dark();
     let busy = state.session.is_some();
     let mut items: Vec<Element<'a, Message>> = Vec::new();
@@ -326,7 +636,38 @@ fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
 
     // cartao: conexoes (Python: busca + lista; vazio oculta ambos)
     let names = state.visible_profiles();
-    let mut conns = iced::widget::column![text("Conexões").size(16)];
+    // Python: cabecalho do cartao com Nova/Editar/Excluir (desativados
+    // enquanto ha sessao ativa)
+    let mut conns = iced::widget::column![iced::widget::row![
+        text("Conexões").size(16),
+        space::Space::new(),
+        tiny_button(
+            dark,
+            "＋ Nova",
+            "hover",
+            "text",
+            "Nova conexão",
+            (!busy).then_some(Message::EditorNew)
+        ),
+        tiny_button(
+            dark,
+            "Editar",
+            "hover",
+            "text",
+            "Editar a conexão selecionada",
+            (!busy).then_some(Message::EditorEdit)
+        ),
+        tiny_button(
+            dark,
+            "Excluir",
+            "danger_bg",
+            "danger_fg",
+            "Excluir a conexão selecionada",
+            (!busy).then_some(Message::EditorDelete)
+        ),
+    ]
+    .spacing(8)
+    .align_y(Vertical::Center),];
     if names.is_empty() {
         conns = conns.push(
             container(text("Nenhuma conexão ainda.\nClique em ＋ Nova ou importe o backup do FortiClient (menu ☰).").size(13).color(pal(dark, "muted")))

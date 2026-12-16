@@ -111,6 +111,40 @@ pub enum Message {
     TrayDisconnect,
     /// Bandeja "Sair": encerra a sessao e fecha de verdade.
     TrayQuit,
+    /// Botão "＋ Nova": editor de uma conexao nova (Python `_edit_profile(None)`).
+    EditorNew,
+    /// Botão "Editar": editor da conexao selecionada (Python `_edit_selected`).
+    EditorEdit,
+    /// Botão "Excluir": confirmacao (Python `_delete_selected`).
+    EditorDelete,
+    /// Confirmacao de exclusao: `true` = "Excluir", `false` = "Cancelar".
+    DeleteConfirmed(bool),
+    /// Editor: campo "Nome".
+    EditorName(String),
+    /// Editor: campo "Usuário".
+    EditorUser(String),
+    /// Editor: campo "Senha" (em branco: perguntar ao conectar).
+    EditorPw(String),
+    /// Editor: dropdown "Motor" (label; "Padrão (…)" vira None).
+    EditorEngine(String),
+    /// Editor: checkbox "Reconectar se a conexão cair (persistente)".
+    EditorPersist(bool),
+    /// Editor: campo "Servidor" do link N.
+    EditorRowHost(usize, String),
+    /// Editor: campo "Porta" do link N (so' digitos, como o SpinButton).
+    EditorRowPort(usize, String),
+    /// Editor: Enter no campo "Servidor" separa `host:porta`/URL colados.
+    EditorRowEnter(usize),
+    /// Editor: "＋ Adicionar link de reserva" (max 10, como o Python).
+    EditorRowAdd,
+    /// Editor: ↑/↓ do link N (delta -1/+1, Python `move`).
+    EditorRowMove(usize, isize),
+    /// Editor: ✕ do link N (com 1 linha so' limpa, nao remove).
+    EditorRowRemove(usize),
+    /// Editor: "Salvar" (Python `on_save`).
+    EditorSave,
+    /// Editor: "Cancelar".
+    EditorCancel,
 }
 
 impl fmt::Debug for Message {
@@ -147,7 +181,89 @@ impl fmt::Debug for Message {
             Message::TrayConnect(n) => f.debug_tuple("TrayConnect").field(n).finish(),
             Message::TrayDisconnect => f.write_str("TrayDisconnect"),
             Message::TrayQuit => f.write_str("TrayQuit"),
+            Message::EditorNew => f.write_str("EditorNew"),
+            Message::EditorEdit => f.write_str("EditorEdit"),
+            Message::EditorDelete => f.write_str("EditorDelete"),
+            Message::DeleteConfirmed(v) => f.debug_tuple("DeleteConfirmed").field(v).finish(),
+            Message::EditorName(t) => f.debug_tuple("EditorName").field(t).finish(),
+            Message::EditorUser(t) => f.debug_tuple("EditorUser").field(t).finish(),
+            // a senha do editor e' secreta: nao entra no Debug (regra 7)
+            Message::EditorPw(_) => f.write_str("EditorPw"),
+            Message::EditorEngine(e) => f.debug_tuple("EditorEngine").field(e).finish(),
+            Message::EditorPersist(v) => f.debug_tuple("EditorPersist").field(v).finish(),
+            Message::EditorRowHost(i, t) => {
+                f.debug_tuple("EditorRowHost").field(i).field(t).finish()
+            }
+            Message::EditorRowPort(i, t) => {
+                f.debug_tuple("EditorRowPort").field(i).field(t).finish()
+            }
+            Message::EditorRowEnter(i) => f.debug_tuple("EditorRowEnter").field(i).finish(),
+            Message::EditorRowAdd => f.write_str("EditorRowAdd"),
+            Message::EditorRowMove(i, d) => {
+                f.debug_tuple("EditorRowMove").field(i).field(d).finish()
+            }
+            Message::EditorRowRemove(i) => f.debug_tuple("EditorRowRemove").field(i).finish(),
+            Message::EditorSave => f.write_str("EditorSave"),
+            Message::EditorCancel => f.write_str("EditorCancel"),
         }
+    }
+}
+
+/// Linha do editor de links (Python `add_row`): servidor + porta.
+///
+/// A porta e' texto digitavel filtrado para digitos (o Python usa
+/// SpinButton 1..65535, sempre numero); vazio vale 443 ao salvar.
+#[derive(Clone, Debug)]
+pub struct LinkRow {
+    pub host: String,
+    pub port: String,
+}
+
+impl LinkRow {
+    /// `host:porta` ou URL colados no campo "Servidor" viram campo separado
+    /// (Python `split_pasted`, no Enter do campo).
+    pub fn split_pasted(&mut self) {
+        let (host, port) = gateway::parse_host_input(&self.host);
+        if host != self.host {
+            self.host = host;
+        }
+        if let Some(p) = port {
+            self.port = p.to_string();
+        }
+    }
+}
+
+/// Editor "Nova conexão"/"Editar conexão" (Python `_edit_profile`).
+///
+/// `existing=None` cria; `Some(nome)` edita (renomear apaga a senha antiga
+/// e move o `last`).
+#[derive(Clone)]
+pub struct Editor {
+    pub existing: Option<String>,
+    pub name: String,
+    pub user: String,
+    /// "em branco: perguntar ao conectar" (placeholder do Python).
+    pub pw: String,
+    /// `None` = "Padrão" (item 0 do dropdown do Python).
+    pub engine: Option<String>,
+    pub rows: Vec<LinkRow>,
+    pub persist: bool,
+    pub error: Option<String>,
+}
+
+impl fmt::Debug for Editor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // a senha nao entra no Debug (regra 7)
+        f.debug_struct("Editor")
+            .field("existing", &self.existing)
+            .field("name", &self.name)
+            .field("user", &self.user)
+            .field("pw", &"…")
+            .field("engine", &self.engine)
+            .field("rows", &self.rows)
+            .field("persist", &self.persist)
+            .field("error", &self.error)
+            .finish()
     }
 }
 
@@ -265,6 +381,13 @@ pub struct AppState {
     pub token_field: String,
     /// Chaveiro disponivel? (decide se "Salvar senha" fica ativo).
     pub keyring: bool,
+    /// Editor "Nova/Editar conexão" aberto (troca a tela principal).
+    pub editor: Option<Editor>,
+    /// Confirmacao de exclusao aberta: nome da conexao.
+    pub delete_confirm: Option<String>,
+    /// Combo "Motor" do editor (iced 0.14 e' stateful: as opcoes ficam
+    /// no State e sao reconstruidas quando o editor abre).
+    pub engine_box: iced::widget::combo_box::State<String>,
 }
 
 impl AppState {
@@ -309,6 +432,9 @@ impl AppState {
             persist: false,
             token_field: String::new(),
             keyring,
+            editor: None,
+            delete_confirm: None,
+            engine_box: iced::widget::combo_box::State::new(Vec::new()),
         }
     }
 
@@ -345,6 +471,9 @@ impl AppState {
             persist: false,
             token_field: String::new(),
             keyring: false,
+            editor: None,
+            delete_confirm: None,
+            engine_box: iced::widget::combo_box::State::new(Vec::new()),
         }
     }
 
@@ -397,6 +526,56 @@ impl AppState {
             }
             Message::TokenCancel => self.cancel_token(),
             Message::CertAnswer(a) => self.answer_cert(a),
+            Message::EditorNew => self.editor_new(),
+            Message::EditorEdit => self.editor_edit(),
+            Message::EditorDelete => self.editor_delete(),
+            Message::DeleteConfirmed(yes) => self.delete_confirmed(yes),
+            Message::EditorName(t) => self.editor_field(|e| e.name = t),
+            Message::EditorUser(t) => self.editor_field(|e| e.user = t),
+            Message::EditorPw(t) => self.editor_field(|e| e.pw = t),
+            Message::EditorEngine(label) => self.editor_engine(&label),
+            Message::EditorPersist(v) => self.editor_field(|e| e.persist = v),
+            Message::EditorRowHost(i, t) => self.editor_field(|e| {
+                if let Some(r) = e.rows.get_mut(i) {
+                    r.host = t;
+                }
+            }),
+            Message::EditorRowPort(i, t) => self.editor_field(|e| {
+                if let Some(r) = e.rows.get_mut(i) {
+                    // SpinButton do Python: sempre numero; so' digitos, max 5
+                    r.port = t.chars().filter(|c| c.is_ascii_digit()).take(5).collect();
+                }
+            }),
+            Message::EditorRowEnter(i) => self.editor_field(|e| {
+                if let Some(r) = e.rows.get_mut(i) {
+                    r.split_pasted();
+                }
+            }),
+            Message::EditorRowAdd => self.editor_field(|e| {
+                if e.rows.len() < 10 {
+                    e.rows.push(LinkRow {
+                        host: String::new(),
+                        port: gateway::DEFAULT_PORT.to_string(),
+                    });
+                }
+            }),
+            Message::EditorRowMove(i, delta) => self.editor_field(|e| {
+                let j = i as isize + delta;
+                if (0..e.rows.len() as isize).contains(&j) {
+                    e.rows.swap(i, j as usize);
+                }
+            }),
+            Message::EditorRowRemove(i) => self.editor_field(|e| {
+                // Python: com uma linha, o ✕ limpa em vez de remover
+                if e.rows.len() == 1 {
+                    e.rows[0].host.clear();
+                    e.rows[0].port = gateway::DEFAULT_PORT.to_string();
+                } else {
+                    e.rows.remove(i.min(e.rows.len() - 1));
+                }
+            }),
+            Message::EditorSave => self.editor_save(),
+            Message::EditorCancel => self.editor_cancel(),
         }
     }
 
@@ -605,6 +784,263 @@ impl AppState {
             self.cert = None;
             p.respond(accept);
         }
+    }
+
+    // ------------------------------------------------------- editor ------
+
+    /// "＋ Nova" (Python `_edit_profile(None)`): uma linha vazia, porta 443.
+    /// Opcoes do dropdown "Motor" (Python: `ENGINE_LABELS` + padrao):
+    /// "Padrão (…)", OpenConnect, openfortivpn.
+    pub fn engine_options(&self) -> Vec<String> {
+        vec![
+            format!("Padrão ({})", engine_label(self.config.default_engine())),
+            engine_label(verkomvpn_core::ENGINE_OPENCONNECT).to_string(),
+            engine_label(verkomvpn_core::ENGINE_OPENFORTIVPN).to_string(),
+        ]
+    }
+
+    /// Reconstrói o estado do combo quando o editor abre (as opcoes
+    /// dependem do "Motor padrão" da config).
+    fn rebuild_engine_box(&mut self) {
+        self.engine_box = iced::widget::combo_box::State::new(self.engine_options());
+    }
+
+    pub fn editor_new(&mut self) {
+        // Python: os botoes ficam insensiveis com sessao ativa
+        if self.editor.is_some() || self.session.is_some() {
+            return;
+        }
+        self.editor = Some(Editor {
+            existing: None,
+            name: String::new(),
+            user: String::new(),
+            pw: String::new(),
+            engine: None,
+            rows: vec![LinkRow {
+                host: String::new(),
+                port: gateway::DEFAULT_PORT.to_string(),
+            }],
+            persist: false,
+            error: None,
+        });
+        self.rebuild_engine_box();
+    }
+
+    /// "Editar" (Python `_edit_selected`): pede selecao quando nao ha.
+    pub fn editor_edit(&mut self) {
+        if self.editor.is_some() || self.session.is_some() {
+            return;
+        }
+        let Some(name) = self.selected.clone() else {
+            self.status = "Selecione a conexão que quer editar.".into();
+            return;
+        };
+        self.open_editor(&name);
+    }
+
+    /// Abre o editor espelhando o perfil (Python `_edit_profile(name)`).
+    fn open_editor(&mut self, name: &str) {
+        let p = self
+            .config
+            .profiles()
+            .get(name)
+            .cloned()
+            .unwrap_or(serde_json::json!({"gateways": [], "user": ""}));
+        let user = p
+            .get("user")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let engine = p
+            .get("engine")
+            .and_then(|v| v.as_str())
+            .filter(|e| verkomvpn_core::ENGINES.contains(e))
+            .map(str::to_string);
+        let gws: Vec<String> =
+            p.get("gateways")
+                .and_then(|v| v.as_array())
+                .map_or(Vec::new(), |a| {
+                    a.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                });
+        let mut rows = gateway::gateway_rows(&gws)
+            .into_iter()
+            .map(|(host, port)| LinkRow {
+                host,
+                port: port.to_string(),
+            })
+            .collect::<Vec<_>>();
+        if rows.is_empty() {
+            rows.push(LinkRow {
+                host: String::new(),
+                port: gateway::DEFAULT_PORT.to_string(),
+            });
+        }
+        self.editor = Some(Editor {
+            existing: Some(name.to_string()),
+            name: name.to_string(),
+            user: user.clone(),
+            // senha guardada (Python: `pwds.get(name, user)`)
+            pw: self.pwds.get(name, &user).unwrap_or_default(),
+            engine,
+            rows,
+            persist: p
+                .get("persistent")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            error: None,
+        });
+        self.rebuild_engine_box();
+    }
+
+    /// "Excluir" (Python `_delete_selected`): abre a confirmacao.
+    pub fn editor_delete(&mut self) {
+        if self.editor.is_some() || self.session.is_some() {
+            return;
+        }
+        let Some(name) = self.selected.clone() else {
+            self.status = "Selecione a conexão que quer excluir.".into();
+            return;
+        };
+        self.delete_confirm = Some(name);
+    }
+
+    /// Confirmacao "Excluir a conexão “…”?": `true` apaga de verdade.
+    pub fn delete_confirmed(&mut self, yes: bool) {
+        let Some(name) = self.delete_confirm.take() else {
+            return;
+        };
+        if !yes {
+            return;
+        }
+        self.pwds.clear(&name);
+        self.config.profiles_mut().remove(&name);
+        if self.last_profile().as_deref() == Some(name.as_str()) {
+            if let Some(o) = self.config.data.as_object_mut() {
+                o.remove("last");
+            }
+        }
+        if self.selected.as_deref() == Some(name.as_str()) {
+            self.selected = None;
+            self.user_field.clear();
+            self.pw_field.clear();
+            self.persist = false;
+        }
+        let _ = self.config.save(); // Python: `cfg.save()` sem tratamento
+        self.status = format!("{} conexoes.", self.config.profiles().len());
+    }
+
+    /// Campos do editor: so' tocam quando o editor esta aberto.
+    fn editor_field(&mut self, f: impl FnOnce(&mut Editor)) {
+        if let Some(e) = self.editor.as_mut() {
+            f(e);
+        }
+    }
+
+    /// Dropdown "Motor": "Padrão (…)" = None; o resto, se for motor valido.
+    /// O dropdown mostra os ROTULOS (Python: `ENGINE_LABELS`); o valor
+    /// gravado e o nome do motor (`ENGINES`).
+    fn editor_engine(&mut self, label: &str) {
+        let engine = if label.starts_with("Padrão (") && label.ends_with(')') {
+            None
+        } else {
+            verkomvpn_core::ENGINES
+                .iter()
+                .find(|eng| verkomvpn_core::engine_label(eng) == label)
+                .map(|eng| eng.to_string())
+        };
+        self.editor_field(|e| e.engine = engine);
+    }
+
+    /// "Cancelar" (Python `cancel.connect`): fecha sem salvar.
+    pub fn editor_cancel(&mut self) {
+        self.editor = None;
+        self.delete_confirm = None;
+    }
+
+    /// Guarda um erro do "Salvar" e devolve o editor a tela (Python `err`).
+    fn editor_error(&mut self, e: Editor, msg: &str) {
+        self.editor = Some(Editor {
+            error: Some(msg.to_string()),
+            ..e
+        });
+    }
+
+    /// "Salvar" (Python `on_save`): valida nome/gateways/usuário,
+    /// renomeia (apagando a senha antiga e movendo o `last`), grava o
+    /// perfil e a senha e reabre a lista com o novo nome selecionado.
+    pub fn editor_save(&mut self) {
+        let Some(e) = self.editor.take() else {
+            return;
+        };
+        let new_name = e.name.trim().to_string();
+        let user = e.user.trim().to_string();
+        if new_name.is_empty() {
+            self.editor_error(e, "Informe o nome.");
+            return;
+        }
+        let old = e.existing.as_deref();
+        if old != Some(new_name.as_str()) && self.config.profiles().contains_key(&new_name) {
+            self.editor_error(e, "Já existe uma conexão com esse nome.");
+            return;
+        }
+        // clone: o editor pode voltar a tela com o erro (Python `err`)
+        let mut rows = e.rows.clone();
+        for r in rows.iter_mut() {
+            r.split_pasted();
+        }
+        // porta vazio = 443 (SpinButton do Python nunca fica vazio; no Rust
+        // o campo aceita texto — digitos ja' sao filtrados no `apply`)
+        let parsed: Vec<(String, u32)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.host.clone(),
+                    r.port.trim().parse().unwrap_or(gateway::DEFAULT_PORT),
+                )
+            })
+            .collect();
+        let (gws, error) = gateway::validate_gateway_rows(&parsed);
+        let Some(gws) = gws else {
+            self.editor_error(e, error.as_deref().unwrap_or("informe ao menos um link."));
+            return;
+        };
+        if !user.is_empty() && !gateway::user_re().is_match(&user) {
+            self.editor_error(e, "Usuário inválido.");
+            return;
+        }
+        // renomear: Python apaga a senha antiga e move o `last`
+        if let Some(oldn) = old {
+            if oldn != new_name {
+                self.pwds.clear(oldn);
+                self.config.profiles_mut().remove(oldn);
+                if self.last_profile().as_deref() == Some(oldn) {
+                    if let Some(o) = self.config.data.as_object_mut() {
+                        o.insert("last".into(), serde_json::json!(new_name));
+                    }
+                }
+            }
+        }
+        let mut p = serde_json::json!({
+            "gateways": gws,
+            "user": user,
+            "persistent": e.persist,
+        });
+        if let Some(en) = &e.engine {
+            p.as_object_mut()
+                .unwrap()
+                .insert("engine".into(), serde_json::json!(en));
+        }
+        self.config.profiles_mut().insert(new_name.clone(), p);
+        let _ = self.config.save(); // Python: `config.save()` sem tratamento
+                                    // "em branco: perguntar ao conectar" — vazio apaga a guardada
+        self.pwds.set(&new_name, &e.pw);
+        self.editor = None;
+        self.selected = Some(new_name.clone());
+        // Python `_reload_list(new_name)`: a lista reflete e o cartao espelha
+        self.select_profile(&new_name);
     }
 
     /// A paleta escura vale? (preferencia do usuario x modo do sistema).
@@ -1116,5 +1552,348 @@ mod tests {
         st.apply(Message::ConnectClicked);
         assert!(st.session.is_some(), "a sessao some apenas no Finished");
         assert_eq!(st.status, "Desconectando…");
+    }
+
+    // ------------------------------------------------------- editor ------
+
+    fn editor_open_new(st: &mut AppState) {
+        st.apply(Message::EditorNew);
+    }
+
+    /// "＋ Nova" abre o editor vazio com uma linha e porta 443 (Python).
+    #[test]
+    fn editor_new_starts_empty_with_one_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        editor_open_new(&mut st);
+        let e = st.editor.as_ref().expect("editor aberto");
+        assert!(e.existing.is_none());
+        assert_eq!(e.rows.len(), 1);
+        assert_eq!(e.rows[0].host, "");
+        assert_eq!(e.rows[0].port, "443");
+        assert!(!e.persist);
+        assert!(e.error.is_none());
+    }
+
+    /// "Editar" sem selecao avisa (Python `_edit_selected`).
+    #[test]
+    fn editor_edit_requires_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        st.apply(Message::EditorEdit);
+        assert!(st.editor.is_none());
+        assert_eq!(st.status, "Selecione a conexão que quer editar.");
+    }
+
+    /// "Editar" espelha o perfil: nome, links, porta, usuario (Python).
+    #[test]
+    fn editor_edit_mirrors_the_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        st.apply(Message::ProfileSelected("Cliente Exemplo".into()));
+        st.apply(Message::EditorEdit);
+        let e = st.editor.as_ref().expect("editor aberto");
+        assert_eq!(e.existing.as_deref(), Some("Cliente Exemplo"));
+        assert_eq!(e.name, "Cliente Exemplo");
+        assert_eq!(e.rows[0].host, "127.0.0.1");
+        assert_eq!(e.rows[0].port, "1");
+        assert_eq!(e.user, "");
+    }
+
+    /// "Salvar" cria o perfil com `host:porta` e o seleciona na lista.
+    #[test]
+    fn editor_save_creates_the_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        editor_open_new(&mut st);
+        st.apply(Message::EditorName("Prefeitura Exemplo".into()));
+        st.apply(Message::EditorRowHost(0, "vpn.exemplo.com".into()));
+        st.apply(Message::EditorSave);
+        assert!(st.editor.is_none(), "o editor fecha");
+        let profiles = st.config.profiles();
+        let p = profiles.get("Prefeitura Exemplo").expect("perfil criado");
+        assert_eq!(
+            p.get("gateways").and_then(|v| v.as_array()).unwrap().len(),
+            1
+        );
+        assert_eq!(p.get("user").and_then(|v| v.as_str()).unwrap(), "");
+        assert_eq!(st.selected.as_deref(), Some("Prefeitura Exemplo"));
+        let gws = p.get("gateways").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(gws[0].as_str().unwrap(), "vpn.exemplo.com:443");
+    }
+
+    /// "Salvar" guarda o motor escolhido (Python: `profiles[..]["engine"]`).
+    #[test]
+    fn editor_save_stores_the_engine() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        editor_open_new(&mut st);
+        st.apply(Message::EditorName("Com Motor".into()));
+        st.apply(Message::EditorRowHost(0, "vpn.exemplo.com".into()));
+        st.apply(Message::EditorEngine(
+            verkomvpn_core::ENGINE_OPENFORTIVPN.into(),
+        ));
+        st.apply(Message::EditorSave);
+        let profiles = st.config.profiles();
+        let p = profiles.get("Com Motor").unwrap();
+        assert_eq!(
+            p.get("engine").and_then(|v| v.as_str()),
+            Some(verkomvpn_core::ENGINE_OPENFORTIVPN)
+        );
+    }
+
+    /// "Salvar" sem nome falha e o editor continua aberto (Python `err`).
+    #[test]
+    fn editor_save_requires_a_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        editor_open_new(&mut st);
+        st.apply(Message::EditorSave);
+        let e = st.editor.as_ref().expect("editor continua aberto");
+        assert_eq!(e.error.as_deref(), Some("Informe o nome."));
+        assert!(!st.config.profiles().contains_key(""));
+    }
+
+    /// "Salvar" com nome ja' usado falha (Python `on_save`).
+    #[test]
+    fn editor_save_rejects_a_duplicate_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        editor_open_new(&mut st);
+        st.apply(Message::EditorName("Cliente Exemplo".into()));
+        st.apply(Message::EditorRowHost(0, "vpn.exemplo.com".into()));
+        st.apply(Message::EditorSave);
+        let e = st.editor.as_ref().expect("editor continua aberto");
+        assert_eq!(
+            e.error.as_deref(),
+            Some("Já existe uma conexão com esse nome.")
+        );
+    }
+
+    /// "Salvar" com usuário fora do padrao falha (Python: `USER_RE`).
+    #[test]
+    fn editor_save_rejects_an_invalid_user() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        editor_open_new(&mut st);
+        st.apply(Message::EditorName("Novo".into()));
+        st.apply(Message::EditorUser("us er!".into()));
+        st.apply(Message::EditorRowHost(0, "vpn.exemplo.com".into()));
+        st.apply(Message::EditorSave);
+        let e = st.editor.as_ref().expect("editor continua aberto");
+        assert_eq!(e.error.as_deref(), Some("Usuário inválido."));
+    }
+
+    /// "Salvar" confere os links (Python: `validate_gateway_rows`),
+    /// separando antes `host:porta` colada sem Enter (Python `split_pasted`).
+    #[test]
+    fn editor_save_splits_and_validates_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        editor_open_new(&mut st);
+        st.apply(Message::EditorName("Novo".into()));
+        st.apply(Message::EditorRowHost(
+            0,
+            "https://vpn.exemplo.com:10443/remote/login?lang=pt".into(),
+        ));
+        st.apply(Message::EditorSave);
+        let profiles = st.config.profiles();
+        let p = profiles.get("Novo").expect("perfil criado");
+        let gws = p.get("gateways").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(gws[0].as_str().unwrap(), "vpn.exemplo.com:10443");
+
+        // servidor invalido: erro do core, editor continua aberto
+        st.apply(Message::EditorEdit);
+        st.apply(Message::EditorName("Novo".into()));
+        st.apply(Message::EditorRowHost(0, "x y".into()));
+        st.apply(Message::EditorSave);
+        let e = st.editor.as_ref().expect("editor continua aberto");
+        assert_eq!(e.error.as_deref(), Some("Link 1: servidor inválido (x y)."));
+    }
+
+    /// Enter no "Servidor" separa o que foi colado (Python `split_pasted`).
+    #[test]
+    fn editor_row_enter_splits_pasted_url() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        editor_open_new(&mut st);
+        st.apply(Message::EditorRowHost(0, "vpn.exemplo.com:4443".into()));
+        st.apply(Message::EditorRowEnter(0));
+        let r = st.editor.as_ref().unwrap().rows[0].clone();
+        assert_eq!(r.host, "vpn.exemplo.com");
+        assert_eq!(r.port, "4443");
+    }
+
+    /// Porta: so' digitos (SpinButton do Python) e vazio vale 443 no save.
+    #[test]
+    fn editor_row_port_keeps_digits_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        editor_open_new(&mut st);
+        st.apply(Message::EditorRowPort(0, "44a4:9".into()));
+        let p = st.editor.as_ref().unwrap().rows[0].port.clone();
+        assert_eq!(p, "4449");
+    }
+
+    /// "＋ Adicionar link de reserva" tem teto de 10 (Python).
+    #[test]
+    fn editor_row_add_stops_at_ten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        editor_open_new(&mut st);
+        for _ in 0..20 {
+            st.apply(Message::EditorRowAdd);
+        }
+        assert_eq!(st.editor.as_ref().unwrap().rows.len(), 10);
+    }
+
+    /// ✕ com uma linha limpa em vez de remover (Python `remove`).
+    #[test]
+    fn editor_row_remove_clears_the_single_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        editor_open_new(&mut st);
+        st.apply(Message::EditorRowHost(0, "vpn.exemplo.com".into()));
+        st.apply(Message::EditorRowPort(0, "8443".into()));
+        st.apply(Message::EditorRowRemove(0));
+        let r = st.editor.as_ref().unwrap().rows[0].clone();
+        assert_eq!(r.host, "");
+        assert_eq!(r.port, "443");
+    }
+
+    /// ✕ com duas linhas remove a linha certa (Python `remove`).
+    #[test]
+    fn editor_row_remove_deletes_when_there_are_two() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        editor_open_new(&mut st);
+        st.apply(Message::EditorRowHost(0, "a.exemplo.com".into()));
+        st.apply(Message::EditorRowAdd);
+        st.apply(Message::EditorRowHost(1, "b.exemplo.com".into()));
+        st.apply(Message::EditorRowRemove(0));
+        let rows = st.editor.as_ref().unwrap().rows.clone();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].host, "b.exemplo.com");
+    }
+
+    /// ↑/↓ trocam de lugar e respeitam as pontas (Python `move`).
+    #[test]
+    fn editor_row_move_swaps_within_bounds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        editor_open_new(&mut st);
+        st.apply(Message::EditorRowHost(0, "a.exemplo.com".into()));
+        st.apply(Message::EditorRowAdd);
+        st.apply(Message::EditorRowHost(1, "b.exemplo.com".into()));
+        st.apply(Message::EditorRowMove(0, -1)); // no-op (ja' esta' no topo)
+        let hosts: Vec<String> = st
+            .editor
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r.host.clone())
+            .collect();
+        assert_eq!(hosts, vec!["a.exemplo.com", "b.exemplo.com"]);
+        st.apply(Message::EditorRowMove(0, 1));
+        let hosts: Vec<String> = st
+            .editor
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r.host.clone())
+            .collect();
+        assert_eq!(hosts, vec!["b.exemplo.com", "a.exemplo.com"]);
+    }
+
+    /// Renomear apaga o perfil antigo e move o `last` (Python `on_save`).
+    #[test]
+    fn editor_save_renames_and_moves_last() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        st.config.data["last"] = serde_json::json!("Cliente Exemplo");
+        st.config.save().unwrap();
+        st.apply(Message::ProfileSelected("Cliente Exemplo".into()));
+        st.apply(Message::EditorEdit);
+        st.apply(Message::EditorName("Cliente Renomeado".into()));
+        st.apply(Message::EditorSave);
+        let profiles = st.config.profiles();
+        assert!(!profiles.contains_key("Cliente Exemplo"));
+        assert!(profiles.contains_key("Cliente Renomeado"));
+        assert_eq!(st.last_profile().as_deref(), Some("Cliente Renomeado"));
+    }
+
+    /// "Cancelar" fecha sem salvar (Python `cancel.connect`).
+    #[test]
+    fn editor_cancel_does_not_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        editor_open_new(&mut st);
+        st.apply(Message::EditorName("Nao Salvo".into()));
+        st.apply(Message::EditorCancel);
+        assert!(st.editor.is_none());
+        assert!(!st.config.profiles().contains_key("Nao Salvo"));
+    }
+
+    /// Dropdown "Motor": "Padrão (…)" volta a None; motor valido, Some.
+    #[test]
+    fn editor_engine_maps_labels_to_engines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        editor_open_new(&mut st);
+        st.apply(Message::EditorEngine(
+            verkomvpn_core::ENGINE_OPENFORTIVPN.into(),
+        ));
+        assert_eq!(
+            st.editor.as_ref().unwrap().engine.as_deref(),
+            Some(verkomvpn_core::ENGINE_OPENFORTIVPN)
+        );
+        st.apply(Message::EditorEngine("Padrão (OpenConnect)".into()));
+        assert!(st.editor.as_ref().unwrap().engine.is_none());
+        // o rotulo "OpenConnect" grava o nome do motor
+        st.apply(Message::EditorEngine("OpenConnect".into()));
+        assert_eq!(
+            st.editor.as_ref().unwrap().engine.as_deref(),
+            Some(verkomvpn_core::ENGINE_OPENCONNECT)
+        );
+    }
+
+    /// "Excluir" pede confirmacao; "Cancelar" nao apaga (Python).
+    #[test]
+    fn delete_confirmation_cancels_safely() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        st.apply(Message::ProfileSelected("Cliente Exemplo".into()));
+        st.apply(Message::EditorDelete);
+        assert_eq!(st.delete_confirm.as_deref(), Some("Cliente Exemplo"));
+        st.apply(Message::DeleteConfirmed(false));
+        assert!(st.config.profiles().contains_key("Cliente Exemplo"));
+    }
+
+    /// "Excluir" confirmado apaga o perfil, a senha e o `last` (Python).
+    #[test]
+    fn delete_confirmed_removes_the_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        st.config.data["last"] = serde_json::json!("Cliente Exemplo");
+        st.config.save().unwrap();
+        st.apply(Message::ProfileSelected("Cliente Exemplo".into()));
+        st.apply(Message::EditorDelete);
+        st.apply(Message::DeleteConfirmed(true));
+        assert!(st.config.profiles().is_empty());
+        assert!(st.last_profile().is_none());
+        assert!(st.selected.is_none());
+        assert_eq!(st.status, "0 conexoes.");
+    }
+
+    /// "Excluir" sem selecao avisa (Python `_delete_selected`).
+    #[test]
+    fn editor_delete_requires_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        st.apply(Message::EditorDelete);
+        assert!(st.delete_confirm.is_none());
+        assert_eq!(st.status, "Selecione a conexão que quer excluir.");
     }
 }
