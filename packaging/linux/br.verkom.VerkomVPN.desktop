@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=VerkomVPN
+GenericName=VPN FortiGate
+Comment=Cliente SSL-VPN FortiGate com failover e 2FA
+Exec=verkomvpn
+Icon=br.verkom.VerkomVPN
+Terminal=false
+Categories=Network;
+Keywords=vpn;fortigate;forticlient;openfortivpn;
+StartupNotify=true
+StartupWMClass=br.verkom.VerkomVPN

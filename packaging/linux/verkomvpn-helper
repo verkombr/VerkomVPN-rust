@@ -1,0 +1,141 @@
+#!/usr/bin/python3 -I
+"""verkomvpn-helper - inicia o cliente VPN como root, com argumentos restritos.
+
+Executado via pkexec (regra polkit: membros do grupo "verkomvpn" nao
+precisam de senha). Aceita SOMENTE:
+
+    verkomvpn-helper openconnect  HOST PORTA USUARIO pin-sha256:<base64>
+    verkomvpn-helper openfortivpn HOST PORTA USUARIO <sha256 hex>
+
+e sempre monta o mesmo comando, sem nenhuma opcao vinda do usuario. Assim,
+liberar este helper nao equivale a liberar root, ao contrario de uma regra
+sudo para o cliente VPN (que aceitaria --script, --pppd-plugin, -c etc.).
+
+A senha e o token chegam pela entrada padrao, nunca pela linha de comando.
+
+O helper fica como supervisor do cliente VPN (processo filho). Para cancelar,
+o app escreve Ctrl+\\ no terminal: o proprio terminal gera SIGQUIT para o
+grupo em primeiro plano, sem checagem de permissao. O cliente VPN ignora
+SIGQUIT; o helper reage encerrando o filho: SIGTERM e, se ele nao sair em
+KILL_AFTER segundos, SIGKILL. Assim o app, que roda sem privilegios, sempre
+consegue cancelar uma conexao, inclusive durante o pedido de token.
+SIGHUP (terminal fechado) tem o mesmo efeito.
+Este arquivo e autocontido de proposito: roda como root e nao importa nada
+de diretorios gravaveis pelo usuario (python3 -I).
+"""
+import os
+import re
+import signal
+import sys
+import time
+
+OPENFORTIVPN = "/usr/bin/openfortivpn"
+KILL_AFTER = 3.0          # s entre SIGTERM e SIGKILL ao cancelar
+OPENCONNECT_CANDIDATES = ("/usr/sbin/openconnect", "/usr/bin/openconnect")
+SAFE_ENV = {
+    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "LANG": "C.UTF-8",
+}
+
+HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.\-]{0,251}[A-Za-z0-9])?$")
+USER_RE = re.compile(r"^[A-Za-z0-9._@\\][A-Za-z0-9._@\\\-]{0,127}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+PIN_RE = re.compile(r"^pin-sha256:[A-Za-z0-9+/]{43}=$")
+
+
+def die(msg, code=2):
+    print(f"verkomvpn-helper: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def run_supervised(exe, cmd, env, kill_after=KILL_AFTER):
+    """Executa o cliente VPN como filho e devolve o codigo de saida dele."""
+    pid = os.fork()
+    if pid == 0:
+        try:
+            # Ctrl+\ e o "pare" do helper; sem isso o cliente geraria core dump
+            signal.signal(signal.SIGQUIT, signal.SIG_IGN)
+            os.execve(exe, cmd, env)
+        finally:
+            os._exit(127)
+
+    stop = {"at": None}
+
+    def on_stop(signum, frame):
+        if stop["at"] is None:
+            stop["at"] = time.monotonic()
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+    # Ctrl+C do terminal e para o filho (mesmo grupo); o helper nao morre
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGQUIT, on_stop)   # app pediu para parar (Ctrl+\)
+    signal.signal(signal.SIGHUP, on_stop)    # terminal fechado
+    signal.signal(signal.SIGTERM, on_stop)
+
+    while True:
+        try:
+            done, status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return 1
+        if done:
+            if os.WIFEXITED(status):
+                return os.WEXITSTATUS(status)
+            return 128 + os.WTERMSIG(status)
+        if stop["at"] is not None and time.monotonic() - stop["at"] > kill_after:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        time.sleep(0.1)
+
+
+def find_openconnect():
+    for p in OPENCONNECT_CANDIDATES:
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    die("openconnect não está instalado (sudo apt install openconnect)", 3)
+
+
+def main(argv):
+    if len(argv) != 6:
+        die("uso: verkomvpn-helper openconnect|openfortivpn HOST PORTA USUARIO CERT")
+    engine, host, port, user, cert = argv[1:]
+    if engine not in ("openconnect", "openfortivpn"):
+        die("motor inválido")
+    if not HOST_RE.match(host):
+        die("host inválido")
+    if not (port.isascii() and port.isdigit()) or not 0 < int(port) < 65536:
+        die("porta inválida")
+    if not USER_RE.match(user):
+        die("usuário inválido")
+    if engine == "openconnect" and not PIN_RE.match(cert):
+        die("pin do certificado inválido")
+    if engine == "openfortivpn" and not SHA256_RE.match(cert):
+        die("hash de certificado inválido")
+    if os.geteuid() != 0:
+        die("precisa rodar como root (use pkexec)")
+
+    gw = f"{host}:{int(port)}"
+    if engine == "openconnect":
+        exe = find_openconnect()
+        cmd = [exe, "--protocol=fortinet", gw,
+               "--user", user,
+               "--servercert", cert,
+               "--reconnect-timeout", "30"]
+    else:
+        if not os.path.isfile(OPENFORTIVPN):
+            die("openfortivpn não está instalado (sudo apt install openfortivpn)", 3)
+        exe = OPENFORTIVPN
+        cmd = [exe, gw,
+               "-c", "/dev/null",            # ignora /etc/openfortivpn/config
+               "-u", user,
+               "--trusted-cert", cert,
+               "--pppd-accept-remote"]       # FortiGate que nao informa o IP remoto
+    sys.exit(run_supervised(exe, cmd, SAFE_ENV))
+
+
+if __name__ == "__main__":
+    main(sys.argv)

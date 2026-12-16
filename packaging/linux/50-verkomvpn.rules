@@ -1,0 +1,10 @@
+// VerkomVPN: membros do grupo "verkomvpn", na sessao local ativa,
+// iniciam o tunel sem digitar senha. Os demais caem no padrao da
+// politica (senha de administrador).
+polkit.addRule(function (action, subject) {
+    if (action.id == "br.verkom.VerkomVPN.connect" &&
+        subject.local && subject.active &&
+        subject.isInGroup("verkomvpn")) {
+        return polkit.Result.YES;
+    }
+});

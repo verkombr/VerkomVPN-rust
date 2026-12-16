@@ -1,0 +1,19 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    if ! getent group verkomvpn >/dev/null; then
+        groupadd --system verkomvpn
+    fi
+    # quem instalou com sudo entra no grupo (conecta sem pedir senha)
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] && id "$SUDO_USER" >/dev/null 2>&1; then
+        if ! id -nG "$SUDO_USER" | tr ' ' '\n' | grep -qx verkomvpn; then
+            usermod -aG verkomvpn "$SUDO_USER"
+            echo "VerkomVPN: usuario '$SUDO_USER' adicionado ao grupo verkomvpn."
+        fi
+    else
+        echo "VerkomVPN: para conectar sem senha, rode: sudo usermod -aG verkomvpn SEU_USUARIO"
+    fi
+fi
+
+exit 0
