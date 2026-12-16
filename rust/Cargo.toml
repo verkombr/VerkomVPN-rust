@@ -60,6 +60,7 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_Shel
 # iced (winit) ja' traz no grafo; so' compila sob cfg(windows).
 windows = { version = "0.58", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
@@ -67,3 +68,6 @@ windows = { version = "0.58", features = [
     "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }
+# nucleo testavel do servico (servicecore/protocol) — o crate de Windows
+# liga o named pipe e o PipeRunner nele
+verkomvpn-core = { path = "core" }

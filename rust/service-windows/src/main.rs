@@ -22,6 +22,8 @@ mod args;
 mod log;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod pipe;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod runner;
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();

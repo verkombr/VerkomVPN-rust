@@ -5,7 +5,9 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+use std::path::Path;
+use std::path::PathBuf;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -29,9 +31,13 @@ fn home_dir() -> Option<PathBuf> {
 pub fn config_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
-        let base = std::env::var("APPDATA")
-            .or_else(|_| home_dir().map(|p| p.to_string_lossy().into_owned()))
-            .unwrap_or_default();
+        // Python: `os.environ.get("APPDATA") or os.path.expanduser("~")`
+        let base = match std::env::var("APPDATA") {
+            Ok(v) => v,
+            Err(_) => home_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        };
         PathBuf::from(base).join("VerkomVPN")
     }
     #[cfg(target_os = "macos")]
