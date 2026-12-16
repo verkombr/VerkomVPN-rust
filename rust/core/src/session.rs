@@ -402,26 +402,23 @@ impl Session {
         let mut st = self.inner.lock().unwrap();
         st.buf
             .push_str(&prompts::strip_ansi(text).replace('\r', ""));
-        let split_at = match st.buf.rfind('\n') {
-            Some(pos) => pos,
-            None => {
-                drop(st);
-                return;
-            }
-        };
-        let pending = st.buf[..split_at].to_string();
-        st.buf.drain(..=split_at);
-        let mut lines: Vec<&str> = pending.split('\n').collect();
-        let last = lines.pop();
-        for line in lines.into_iter().chain(last) {
-            if !line.trim().is_empty() {
-                drop(st);
-                self.line(line);
-                st = self.inner.lock().unwrap();
-            }
+        // linhas completas agora; o que sobra (sem '\n' final) fica no buf e
+        // ainda passa pela classificacao de prompt (como no Python)
+        let mut lines: Vec<String> = Vec::new();
+        if let Some(pos) = st.buf.rfind('\n') {
+            let pending = st.buf[..pos].to_string();
+            st.buf.drain(..=pos);
+            lines = pending
+                .split('\n')
+                .filter(|l| !l.trim().is_empty())
+                .map(str::to_string)
+                .collect();
         }
         let buf = st.buf.clone();
         drop(st);
+        for line in &lines {
+            self.line(line);
+        }
         let kind = prompts::classify_prompt(&buf);
         match kind {
             Some(Prompt::Otp) => {
@@ -680,5 +677,560 @@ impl Session {
         st.connected = false;
         drop(st);
         self.ui.finished(self, msg);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cert;
+    use crate::config::Config;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+
+    static DER: &[u8] = include_bytes!("../tests/data/cert-rsa.der");
+    static DER_OTHER: &[u8] = include_bytes!("../tests/data/cert-ec.der");
+
+    fn sha() -> String {
+        cert::cert_sha256(DER)
+    }
+
+    fn sha_other() -> String {
+        cert::cert_sha256(DER_OTHER)
+    }
+
+    fn pin() -> String {
+        cert::cert_spki_pin(DER).unwrap()
+    }
+
+    // ---------------------------------------------------------- loop fake --
+    type Pending = (u64, Box<dyn FnOnce() + Send>);
+
+    /// post/call_later com relogio virtual; a thread de probe posta na fila.
+    struct VLoop {
+        q: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+        now: Mutex<u64>,
+        timers: Mutex<BTreeMap<u64, Pending>>,
+        next_id: Mutex<u64>,
+    }
+
+    impl VLoop {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                q: Mutex::new(Vec::new()),
+                now: Mutex::new(0),
+                timers: Mutex::new(BTreeMap::new()),
+                next_id: Mutex::new(0),
+            })
+        }
+
+        fn pump(&self, until: impl Fn() -> bool, timeout_ms: u64) -> bool {
+            let end = Instant::now() + Duration::from_millis(timeout_ms);
+            loop {
+                if let Some(f) = self.q.lock().unwrap().pop() {
+                    f();
+                    continue;
+                }
+                if until() {
+                    return true;
+                }
+                if Instant::now() >= end {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            until()
+        }
+
+        fn advance(&self, sec: u64) {
+            *self.now.lock().unwrap() += sec;
+            let now = *self.now.lock().unwrap();
+            let due = {
+                let mut t = self.timers.lock().unwrap();
+                let ids: Vec<u64> = t
+                    .iter()
+                    .filter(|(_, (at, _))| *at <= now)
+                    .map(|(id, _)| *id)
+                    .collect();
+                let mut v = Vec::new();
+                for id in ids {
+                    if let Some((at, f)) = t.remove(&id) {
+                        v.push((at, f));
+                    }
+                }
+                v.sort_by_key(|(at, _)| *at);
+                v
+            };
+            for (_, f) in due {
+                f();
+            }
+            self.pump(|| false, 200);
+        }
+    }
+
+    impl Loop for VLoop {
+        fn post(&self, f: Box<dyn FnOnce() + Send>) {
+            self.q.lock().unwrap().push(f);
+        }
+
+        fn call_later(&self, sec: u64, f: Box<dyn FnOnce() + Send>) -> u64 {
+            let at = *self.now.lock().unwrap() + sec;
+            let id = {
+                let mut n = self.next_id.lock().unwrap();
+                *n += 1;
+                *n
+            };
+            self.timers.lock().unwrap().insert(id, (at, f));
+            id
+        }
+
+        fn cancel(&self, id: u64) {
+            self.timers.lock().unwrap().remove(&id);
+        }
+    }
+
+    // --------------------------------------------------------------- ui fake --
+    struct UI {
+        statuses: Mutex<Vec<String>>,
+        token_asks: AtomicU32,
+        token_open: AtomicBool,
+        finished_msg: Mutex<Option<String>>,
+        cert_answer: AtomicBool,
+        cert_asked: Mutex<Option<String>>,
+    }
+
+    impl UI {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                statuses: Mutex::new(Vec::new()),
+                token_asks: AtomicU32::new(0),
+                token_open: AtomicBool::new(false),
+                finished_msg: Mutex::new(None),
+                cert_answer: AtomicBool::new(true),
+                cert_asked: Mutex::new(None),
+            })
+        }
+
+        fn statuses(&self) -> Vec<String> {
+            self.statuses.lock().unwrap().clone()
+        }
+        fn token_asks(&self) -> u32 {
+            self.token_asks.load(Ordering::SeqCst)
+        }
+        fn token_open(&self) -> bool {
+            self.token_open.load(Ordering::SeqCst)
+        }
+        fn finished(&self) -> Option<String> {
+            self.finished_msg.lock().unwrap().clone()
+        }
+        fn cert_asked(&self) -> Option<String> {
+            self.cert_asked.lock().unwrap().clone()
+        }
+    }
+
+    impl Ui for UI {
+        fn log(&self, _text: &str) {}
+        fn status(&self, text: &str) {
+            self.statuses.lock().unwrap().push(text.to_string());
+        }
+        fn ask_token(&self, _session: &Session) {
+            self.token_asks.fetch_add(1, Ordering::SeqCst);
+            self.token_open.store(true, Ordering::SeqCst);
+        }
+        fn close_token(&self) {
+            self.token_open.store(false, Ordering::SeqCst);
+        }
+        fn notify(&self, _title: &str, _body: &str) {}
+        fn confirm_cert(
+            &self,
+            key: &str,
+            _old: &str,
+            _new: &str,
+            on_answer: Box<dyn FnOnce(bool) + Send>,
+        ) {
+            *self.cert_asked.lock().unwrap() = Some(key.to_string());
+            on_answer(self.cert_answer.load(Ordering::SeqCst));
+        }
+        fn changed(&self, _session: &Session) {}
+        fn finished(&self, _session: &Session, msg: &str) {
+            *self.finished_msg.lock().unwrap() = Some(msg.to_string());
+        }
+    }
+
+    // ---------------------------------------------------------- backend fake --
+    struct Handle {
+        events: SessionEvents,
+        args: (String, String, u32, String, String, Option<String>),
+        written: Mutex<Vec<String>>,
+        stops: Mutex<Vec<bool>>,
+    }
+
+    impl Handle {
+        fn written(&self) -> Vec<String> {
+            self.written.lock().unwrap().clone()
+        }
+        fn stops(&self) -> Vec<bool> {
+            self.stops.lock().unwrap().clone()
+        }
+        fn out(&self, text: &str) {
+            self.events.on_output(text)
+        }
+        fn exit(&self, code: i64) {
+            self.events.on_exit(code)
+        }
+    }
+
+    impl TunnelHandle for Handle {
+        fn write(&self, text: &str) -> Result<(), std::io::Error> {
+            self.written.lock().unwrap().push(text.to_string());
+            Ok(())
+        }
+        fn stop(&self, force: bool) {
+            self.stops.lock().unwrap().push(force);
+        }
+    }
+
+    impl TunnelHandle for Arc<Handle> {
+        fn write(&self, text: &str) -> Result<(), std::io::Error> {
+            TunnelHandle::write(&**self, text)
+        }
+        fn stop(&self, force: bool) {
+            TunnelHandle::stop(&**self, force)
+        }
+    }
+
+    struct FakeBackend {
+        handles: Mutex<Vec<Arc<Handle>>>,
+    }
+
+    impl FakeBackend {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                handles: Mutex::new(Vec::new()),
+            })
+        }
+        fn count(&self) -> usize {
+            self.handles.lock().unwrap().len()
+        }
+        fn handle(&self, i: usize) -> Arc<Handle> {
+            self.handles.lock().unwrap()[i].clone()
+        }
+    }
+
+    impl Backend for FakeBackend {
+        fn start(
+            &self,
+            events: SessionEvents,
+            engine: &str,
+            host: &str,
+            port: u32,
+            user: &str,
+            cert_sha256: &str,
+            cert_pin: Option<&str>,
+        ) -> Result<Box<dyn TunnelHandle>, std::io::Error> {
+            let h = Arc::new(Handle {
+                events,
+                args: (
+                    engine.to_string(),
+                    host.to_string(),
+                    port,
+                    user.to_string(),
+                    cert_sha256.to_string(),
+                    cert_pin.map(str::to_string),
+                ),
+                written: Mutex::new(Vec::new()),
+                stops: Mutex::new(Vec::new()),
+            });
+            self.handles.lock().unwrap().push(h.clone());
+            Ok(Box::new(h))
+        }
+    }
+
+    // ------------------------------------------------------------------ ctx --
+    fn ok_probe() -> Arc<Probe> {
+        Arc::new(
+            |_host: &str, _port: u32| -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
+                Ok(DER.to_vec())
+            },
+        )
+    }
+
+    fn flaky_probe() -> Arc<Probe> {
+        Arc::new(
+            |host: &str, _port: u32| -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
+                if host == "down.com" {
+                    Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timeout",
+                    )))
+                } else {
+                    Ok(DER.to_vec())
+                }
+            },
+        )
+    }
+
+    struct Ctx {
+        tmp: tempfile::TempDir,
+        lp: Arc<VLoop>,
+        ui: Arc<UI>,
+        backend: Arc<FakeBackend>,
+    }
+
+    impl Ctx {
+        fn new() -> Self {
+            Self {
+                tmp: tempfile::tempdir().unwrap(),
+                lp: VLoop::new(),
+                ui: UI::new(),
+                backend: FakeBackend::new(),
+            }
+        }
+
+        fn config_path(&self) -> std::path::PathBuf {
+            self.tmp.path().join("c.json")
+        }
+
+        fn seed_cert(&self, key: &str, sha: &str) {
+            let mut cfg = Config::new(self.config_path());
+            cfg.load();
+            cfg.certs_mut()
+                .insert(key.to_string(), serde_json::Value::String(sha.to_string()));
+            cfg.save().unwrap();
+        }
+
+        fn read_cert(&self, key: &str) -> Option<String> {
+            let mut cfg = Config::new(self.config_path());
+            cfg.load();
+            cfg.certs()
+                .get(key)
+                .and_then(|v| v.as_str().map(str::to_string))
+        }
+
+        fn make(&self, gws: &[&str], persistent: bool, probe: Option<Arc<Probe>>) -> Arc<Session> {
+            let mut cfg = Config::new(self.config_path());
+            cfg.load();
+            let ui = self.ui.clone();
+            let ui: Arc<dyn Ui> = ui;
+            let backend = self.backend.clone();
+            let backend: Arc<dyn Backend> = backend;
+            let lp = self.lp.clone();
+            let lp: Arc<dyn Loop> = lp;
+            Session::new(
+                "Cliente",
+                gws.iter().map(|g| g.to_string()).collect(),
+                "joao",
+                "segredo",
+                "openconnect",
+                persistent,
+                cfg,
+                ui,
+                backend,
+                lp,
+                probe.unwrap_or_else(ok_probe),
+            )
+        }
+
+        fn started(&self, n: usize) -> Arc<Handle> {
+            let b = self.backend.clone();
+            assert!(
+                self.lp.pump(move || b.count() >= n, 3000),
+                "cliente VPN nao foi iniciado"
+            );
+            self.backend.handle(n - 1)
+        }
+
+        /// Conecta ate o "Configured as": senha pedida e respondida, token
+        /// enviado, tunel estabelecido.
+        fn connect_with_token(&self) -> (Arc<Session>, Arc<Handle>) {
+            let s = self.make(&["a.com:4443"], false, None);
+            s.start();
+            let h = self.started(1);
+            h.out("\x1b[?25lPOST https://a.com:4443/remote/login\r\nPassword: ");
+            assert!(self.lp.pump(|| !h.written().is_empty(), 3000));
+            assert_eq!(h.written(), vec!["segredo\n".to_string()]);
+            h.out("\r\nCode: ");
+            assert!(self.lp.pump(|| self.ui.token_asks() >= 1, 3000));
+            assert_eq!(self.ui.token_asks(), 1);
+            s.send_token("123456");
+            assert_eq!(h.written().last().unwrap(), "123456\n");
+            h.out("Configured as 10.0.0.9, with SSL disconnected and DTLS established\r\n");
+            assert!(self.lp.pump(|| s.connected(), 3000));
+            (s, h)
+        }
+    }
+
+    impl Default for Ctx {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    #[test]
+    fn backend_args_and_connected() {
+        let c = Ctx::new();
+        let (s, h) = c.connect_with_token();
+        assert_eq!(
+            h.args,
+            (
+                "openconnect".to_string(),
+                "a.com".to_string(),
+                4443,
+                "joao".to_string(),
+                sha(),
+                Some(pin())
+            )
+        );
+        assert!(s.connected());
+        assert!(!c.ui.token_open());
+        assert!(c
+            .ui
+            .statuses()
+            .contains(&"✅ Conectado — Cliente (link 1)".to_string()));
+        for st in c.ui.statuses() {
+            assert!(!st.contains("a.com"));
+        }
+    }
+
+    #[test]
+    fn disconnect_clean() {
+        let c = Ctx::new();
+        let (s, h) = c.connect_with_token();
+        s.stop("Desconectado");
+        assert_eq!(h.stops(), vec![false]); // logout limpo primeiro
+        h.exit(0);
+        assert!(c.lp.pump(|| c.ui.finished().is_some(), 3000));
+        assert_eq!(c.ui.finished().as_deref(), Some("Desconectado"));
+    }
+
+    #[test]
+    fn disconnect_escalates_when_logout_hangs() {
+        let c = Ctx::new();
+        let (s, h) = c.connect_with_token();
+        s.stop("Desconectado");
+        c.lp.advance(LOGOUT_TIMEOUT);
+        assert_eq!(h.stops(), vec![false, true]); // depois forca
+    }
+
+    #[test]
+    fn cancel_token_is_immediate() {
+        let c = Ctx::new();
+        let s = c.make(&["a.com:4443"], false, None);
+        s.start();
+        let h = c.started(1);
+        h.out("Password: ");
+        h.out("\nCode: ");
+        assert!(c.lp.pump(|| c.ui.token_asks() >= 1, 3000));
+        s.stop("Cancelado.");
+        assert_eq!(h.stops(), vec![true]); // sem esperar logout
+        h.exit(1);
+        assert!(c.lp.pump(|| c.ui.finished().is_some(), 3000));
+        assert_eq!(c.ui.finished().as_deref(), Some("Cancelado."));
+    }
+
+    #[test]
+    fn watchdog_frees_ui() {
+        let c = Ctx::new();
+        let s = c.make(&["a.com:4443"], false, None);
+        s.start();
+        c.started(1);
+        s.stop("Cancelado.");
+        c.lp.advance(STOP_WATCHDOG);
+        assert!(c
+            .ui
+            .finished()
+            .as_deref()
+            .unwrap()
+            .contains("Encerramento não confirmado"));
+    }
+
+    #[test]
+    fn failover_skips_offline_link() {
+        let c = Ctx::new();
+        let s = c.make(&["down.com:443", "up.com:4443"], false, Some(flaky_probe()));
+        s.start();
+        let h = c.started(1);
+        assert_eq!((h.args.1.as_str(), h.args.2), ("up.com", 4443));
+        assert_eq!(s.idx(), 1);
+    }
+
+    #[test]
+    fn next_link_when_first_fails_before_auth() {
+        let c = Ctx::new();
+        let s = c.make(&["a.com:443", "b.com:443"], false, None);
+        s.start();
+        c.started(1).exit(1);
+        let h2 = c.started(2);
+        assert_eq!(h2.args.1, "b.com");
+    }
+
+    #[test]
+    fn no_next_link_after_token() {
+        let c = Ctx::new();
+        let s = c.make(&["a.com:443", "b.com:443"], false, None);
+        s.start();
+        let h = c.started(1);
+        h.out("Code: ");
+        assert!(c.lp.pump(|| c.ui.token_asks() >= 1, 3000));
+        h.exit(1);
+        assert!(c.lp.pump(|| c.ui.finished().is_some(), 3000));
+        assert_eq!(c.backend.count(), 1);
+        assert!(c.ui.finished().unwrap().contains("após o token"));
+    }
+
+    #[test]
+    fn persistent_reconnects_after_drop() {
+        let c = Ctx::new();
+        let s = c.make(&["a.com:4443"], true, None);
+        s.start();
+        let h = c.started(1);
+        h.out("Configured as 10.0.0.9\n");
+        assert!(c.lp.pump(|| s.connected(), 3000));
+        h.exit(0);
+        assert!(c.lp.pump(|| s.timer_set(), 3000));
+        c.lp.advance(crate::RECONNECT_DELAY);
+        c.started(2);
+    }
+
+    #[test]
+    fn changed_cert_asks_and_can_refuse() {
+        let c = Ctx::new();
+        c.seed_cert("a.com:4443", &sha_other());
+        c.ui.cert_answer.store(false, Ordering::SeqCst);
+        let s = c.make(&["a.com:4443"], false, None);
+        s.start();
+        assert!(c.lp.pump(|| c.ui.finished().is_some(), 3000));
+        assert_eq!(c.ui.cert_asked().as_deref(), Some("a.com:4443"));
+        assert_eq!(c.backend.count(), 0);
+        assert!(c.ui.finished().unwrap().contains("certificado alterado"));
+    }
+
+    #[test]
+    fn password_sent_once_never_in_loop() {
+        let c = Ctx::new();
+        let s = c.make(&["a.com:443", "b.com:443"], false, None);
+        s.start();
+        let h = c.started(1);
+        h.out("Password: ");
+        assert!(c.lp.pump(|| !h.written().is_empty(), 3000));
+        h.out("POST https://a.com/remote/logincheck\nPassword: "); // recusada
+        assert!(c.lp.pump(|| !h.stops().is_empty(), 3000));
+        assert_eq!(h.written(), vec!["segredo\n".to_string()]); // uma vez so
+        assert_eq!(h.stops(), vec![true]); // encerra na hora
+        h.exit(1);
+        assert!(c.lp.pump(|| c.ui.finished().is_some(), 3000));
+        assert_eq!(c.ui.finished().as_deref(), Some(crate::PASSWORD_REJECTED));
+        assert_eq!(c.backend.count(), 1); // nao tenta o link 2
+    }
+
+    #[test]
+    fn new_cert_is_pinned() {
+        let c = Ctx::new();
+        let s = c.make(&["a.com:4443"], false, None);
+        s.start();
+        c.started(1);
+        assert_eq!(c.read_cert("a.com:4443").as_deref(), Some(sha().as_str()));
     }
 }
