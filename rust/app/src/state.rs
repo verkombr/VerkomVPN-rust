@@ -2513,4 +2513,237 @@ mod tests {
         let name = os_name().expect("os-release existe mas os_name() deu None");
         assert!(!name.is_empty());
     }
+
+    // --------------------------------------------------- atualizacoes ---
+    /// Rede contada (testes): responde com um corpo fixo a qualquer URL;
+    /// corpo vazio = falha. O contador prova quando o GitHub foi (ou
+    /// nao) consultado.
+    struct Counted {
+        body: Vec<u8>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl core_updates::Fetcher for Counted {
+        fn get(
+            &self,
+            _url: &str,
+            _timeout: u64,
+            _accept: &str,
+        ) -> Result<core_updates::Fetched, core_updates::UpdateError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.body.is_empty() {
+                return Err(core_updates::UpdateError("falha de rede".into()));
+            }
+            Ok(core_updates::Fetched {
+                body: self.body.clone(),
+                content_length: None,
+            })
+        }
+    }
+
+    /// Corpo da API `latest release` (mesmo formato que o core espera).
+    fn release_body(tag: &str) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "tag_name": tag,
+            "draft": false,
+            "prerelease": false,
+            "html_url": "https://github.com/verkombr/VerkomVPN/releases",
+            "body": "",
+            "assets": [
+                {"name": core_updates::ASSET_DEB,
+                 "browser_download_url": format!(
+                     "https://github.com/verkombr/VerkomVPN/releases/download/{tag}/{}",
+                     core_updates::ASSET_DEB
+                 )},
+                {"name": core_updates::SUMS_NAME,
+                 "browser_download_url": format!(
+                     "https://github.com/verkombr/VerkomVPN/releases/download/{tag}/{}",
+                     core_updates::SUMS_NAME
+                 )}
+            ]
+        }))
+        .unwrap()
+    }
+
+    fn info_v999() -> core_updates::UpdateInfo {
+        core_updates::UpdateInfo {
+            version: "9.9.9".into(),
+            page: "https://github.com/verkombr/VerkomVPN/releases".into(),
+            notes: String::new(),
+            assets: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// `check_updates` desligado: o timer (nada a ver com o menu) NAO
+    /// consulta o GitHub; a manual continua funcionando (testes abaixo)
+    /// (spec, item 7).
+    #[test]
+    fn disabled_check_updates_makes_no_network_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(tmp.path().join("config.json"));
+        cfg.data = json!({ "check_updates": false });
+        cfg.save().unwrap();
+        cfg.load();
+        let mut st = AppState::with_config(cfg);
+        let net = std::sync::Arc::new(Counted {
+            body: release_body("v9.9.9"),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        st.update_fetcher = net.clone();
+        st.start_check(false);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(net.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(st.update_info.is_none());
+    }
+
+    /// Manual com versao nova: barra visivel + notificacao pendente
+    /// (Python `_update_checked`); a consulta foi exatamente uma.
+    #[test]
+    fn manual_check_shows_bar_and_notifies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        let net = std::sync::Arc::new(Counted {
+            body: release_body("v9.9.9"),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        st.update_fetcher = net.clone();
+        st.start_check(true);
+        assert_eq!(st.status, "Verificando atualizações…");
+        // a verificacao roda em thread e volta pela caixa de entrada
+        for _ in 0..200 {
+            st.pump_once(Message::Wake);
+            if st.update_info.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(st.update_info.is_some(), "update_info nao apareceu");
+        assert_eq!(st.update_info.as_ref().unwrap().version, "9.9.9");
+        assert!(!st.update_bar_hidden);
+        assert!(st.pending_notify.is_some());
+        assert_eq!(net.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Manual ja' em dia: so' a linha de status (Python `None + manual`).
+    #[test]
+    fn manual_check_up_to_date_reports_current_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        let net = std::sync::Arc::new(Counted {
+            body: release_body(&format!("v{}", verkomvpn_core::VERSION)),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        st.update_fetcher = net.clone();
+        st.start_check(true);
+        for _ in 0..200 {
+            st.pump_once(Message::Wake);
+            if st.status.starts_with("Você já está") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            st.status,
+            format!(
+                "Você já está na versão mais recente ({}).",
+                verkomvpn_core::VERSION
+            )
+        );
+        assert!(st.update_info.is_none());
+    }
+
+    /// Manual sem rede: status com o motivo (Python `err + manual`);
+    /// nada fica "nao respondido".
+    #[test]
+    fn manual_check_network_error_shows_the_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        let net = std::sync::Arc::new(Counted {
+            body: Vec::new(), // qualquer consulta falha
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        st.update_fetcher = net.clone();
+        st.start_check(true);
+        for _ in 0..200 {
+            st.pump_once(Message::Wake);
+            if st.status.starts_with("Não foi possível verificar") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(st.status.contains("falha de rede"), "status: {}", st.status);
+        assert!(st.update_info.is_none());
+    }
+
+    /// Cancelar o pkexec (126/127): "Atualização cancelada.", o app segue
+    /// normal e a atualizacao continua disponivel (botao/barra/bandeja)
+    /// (spec, item 5).
+    #[test]
+    fn pkexec_cancel_keeps_the_app_running() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        st.update_info = Some(info_v999());
+        st.update_running = true;
+        st.apply(Message::UpdateFinished(
+            crate::update::UpdateOutcome::Cancelled,
+        ));
+        assert_eq!(st.status, "Atualização cancelada.");
+        assert!(!st.update_running);
+        assert_eq!(
+            st.update_info.as_ref().map(|i| i.version.as_str()),
+            Some("9.9.9")
+        );
+        assert!(st.update_done.is_none());
+    }
+
+    /// Sucesso: modal "atualizado" com a versao, `update_info` limpo
+    /// (barra/bandeja sem o item); "Depois" fecha (Python
+    /// `_update_installed`).
+    #[test]
+    fn installed_update_opens_dialog_and_clears_info() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        st.update_info = Some(info_v999());
+        st.update_running = true;
+        st.apply(Message::UpdateFinished(
+            crate::update::UpdateOutcome::Installed,
+        ));
+        assert!(!st.update_running);
+        assert!(st.update_info.is_none());
+        assert_eq!(st.update_done.as_deref(), Some("9.9.9"));
+        st.apply(Message::UpdateDoneLater);
+        assert!(st.update_done.is_none());
+    }
+
+    /// Falha no meio: status com o motivo, botao "liberado" de novo e a
+    /// atualizacao persiste (Python `_update_failed`).
+    #[test]
+    fn failed_update_shows_reason_and_keeps_the_bar() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        st.update_info = Some(info_v999());
+        st.update_running = true;
+        st.apply(Message::UpdateFinished(
+            crate::update::UpdateOutcome::Failed("apt: pacote nao encontrado".into()),
+        ));
+        assert_eq!(
+            st.status,
+            "Atualização não concluída: apt: pacote nao encontrado"
+        );
+        assert!(!st.update_running);
+        assert!(st.update_info.is_some());
+        assert!(st.update_done.is_none());
+    }
+
+    /// "Depois" da barra: esconde so' a barra; a versao segue valendo
+    /// (item da bandeja / novo "Verificar agora") (Python `set_visible`).
+    #[test]
+    fn update_later_hides_only_the_bar() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        st.update_info = Some(info_v999());
+        st.apply(Message::UpdateLater);
+        assert!(st.update_bar_hidden);
+        assert!(st.update_info.is_some());
+    }
 }

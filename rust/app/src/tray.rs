@@ -301,6 +301,51 @@ mod tests {
             .any(|l| l.starts_with("Atualizar")));
     }
 
+    /// "Atualizar" abre a janela e comeca o fluxo — nesta ordem (Python
+    /// `self.present(); self._start_update()`).
+    #[test]
+    fn update_item_shows_the_window_and_starts_the_flow() {
+        let mut d = data();
+        d.update = Some("2.0.0".into());
+        let seen: Arc<Mutex<Vec<Message>>> = Arc::new(Mutex::new(Vec::new()));
+        let s = seen.clone();
+        let items = build_menu(&d, move |m| s.lock().unwrap().push(m));
+        let item = items
+            .iter()
+            .find(|m| matches!(m, MenuItem::Standard(i) if i.label.starts_with("Atualizar")))
+            .expect("item de atualizacao no menu");
+        let MenuItem::Standard(i) = item else {
+            panic!("o item de atualizacao nao e' Standard");
+        };
+        (i.activate)(&mut State {
+            loop_: UiLoop::new(),
+            data: Arc::new(Mutex::new(Data::default())),
+        });
+        let v = seen.lock().unwrap();
+        assert_eq!(v.len(), 2);
+        assert!(matches!(v[0], Message::TrayShow));
+        assert!(matches!(v[1], Message::UpdateStart));
+    }
+
+    /// `snapshot` expoe a versao descoberta: e' o que faz o item "Atualizar
+    /// para a versão X" aparecer no menu.
+    #[test]
+    fn snapshot_reflects_the_pending_update() {
+        use std::collections::BTreeMap;
+        use verkomvpn_core::config::Config;
+        use verkomvpn_core::updates::UpdateInfo;
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config::new(tmp.path().join("config.json"));
+        let mut st = AppState::with_config(cfg);
+        st.update_info = Some(UpdateInfo {
+            version: "9.9.9".into(),
+            page: "https://github.com/verkombr/VerkomVPN/releases".into(),
+            notes: String::new(),
+            assets: BTreeMap::new(),
+        });
+        assert_eq!(snapshot(&st).update.as_deref(), Some("9.9.9"));
+    }
+
     #[test]
     fn status_is_truncated_to_seventy_chars() {
         let mut d = data();
