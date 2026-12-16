@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core", "app"]
+members = ["core", "app", "service-windows"]
 
 [workspace.package]
 version = "0.1.0"
@@ -46,6 +46,9 @@ rustls-native-certs = "0.8"
 # o `execv` do "Reiniciar agora" (regra 9) e o `nix::unistd`, ja' sem
 # feature proprio no nix 0.32 (unistd e' base)
 nix = { version = "0.32", features = ["process", "term", "signal", "fs", "ioctl", "user"] }
+# chrono (MIT OR Apache-2.0; usando MIT): data/hora local da linha de log do
+# servico (Python `time.strftime("%Y-%m-%d %H:%M:%S")`).
+chrono = "0.4"
 # windows-sys (MIT OR Apache-2.0; usando MIT): ShellExecuteW do fluxo de
 # atualizacao no Windows (regra 9) — `os.startfile(path, "open", ...)`
 # do Python. So' e' usado sob cfg(windows); a versao 0.59 e a mesma que a

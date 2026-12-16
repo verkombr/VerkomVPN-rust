@@ -1,0 +1,19 @@
+[package]
+name = "verkomvpn-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Servico do Windows (LocalSystem) do VerkomVPN: OpenConnect via named pipe"
+
+# Mesmo nome de executavel do PyInstaller (installer.iss referencia
+# {app}\service\VerkomVPN-Service.exe com --install/--stop/--uninstall/--selftest)
+[[bin]]
+name = "VerkomVPN-Service"
+path = "src/main.rs"
+
+[dependencies]
+# data/hora local das linhas de log (Python time.strftime)
+chrono.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
