@@ -145,6 +145,15 @@ mod imp {
     unsafe impl Send for PipeInner {}
     unsafe impl Sync for PipeInner {}
 
+    /// Um handle Win32 trafegando entre threads (o `HANDLE` do crate
+    /// `windows` nao e' `Send`/`Sync`): aqui so' e' LIDO na outra thread
+    /// (`WaitForMultipleObjects`, `SetEvent`, `CancelIoEx`) — quem fecha
+    /// e' sempre a thread dona.
+    #[derive(Clone, Copy)]
+    pub struct SendHandle(pub HANDLE);
+    unsafe impl Send for SendHandle {}
+    unsafe impl Sync for SendHandle {}
+
     /// Pipe com I/O sobreposto (Python `OverlappedPipe`): leitura e
     /// escrita em paralelo na mesma thread.
     pub struct OverlappedPipe {

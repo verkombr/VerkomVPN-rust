@@ -43,6 +43,7 @@ pub fn quote_arg(arg: &str) -> String {
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use crate::pipe::SendHandle;
     use std::fs::File;
     use std::io::{self, Read, Write};
     use std::mem::size_of;
@@ -110,9 +111,6 @@ mod imp {
 
     /// Handle de processo trafegando para a thread do pump: o filho ja'
     /// tem a sua propria copia, e esta e a que a gente fecha no `wait`.
-    struct SendHandle(HANDLE);
-    unsafe impl Send for SendHandle {}
-
     /// `WaitForSingleObject` + `GetExitCodeProcess` (Python `proc.wait()`).
     fn wait_process(h: HANDLE) -> i64 {
         unsafe {
@@ -325,7 +323,12 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{encode_pipe_input, kill_tree, PipeRunner};
+pub use imp::PipeRunner;
+// o backend do app (parte 3d) usara' esses do lado Windows; ate' la' o
+// bin so' emprega o PipeRunner
+#[cfg(windows)]
+#[allow(unused_imports)]
+pub use imp::{encode_pipe_input, kill_tree};
 
 #[cfg(test)]
 mod tests {

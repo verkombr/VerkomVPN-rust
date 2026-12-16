@@ -23,6 +23,8 @@ serde_json.workspace = true
 # API Win32 do named pipe, pipes do OpenConnect e SCM
 # (Python win32pipe/win32file/win32security)
 windows.workspace = true
+# host do servico (Python servicemanager/start_service_ctrl_dispatcher)
+windows-service.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

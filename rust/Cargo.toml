@@ -69,6 +69,10 @@ windows = { version = "0.58", features = [
     "Win32_System_Services",
     "Win32_System_Threading",
 ] }
+# windows-service (MIT OR Apache-2.0; usando MIT): host do servico
+# (equivalente ao servicemanager/start_service_ctrl_dispatcher Python)
+# do VerkomVPN — RUST-PORT 3.3. So' compila sob cfg(windows).
+windows-service = "0.8"
 # nucleo testavel do servico (servicecore/protocol) — o crate de Windows
 # liga o named pipe e o PipeRunner nele
 verkomvpn-core = { path = "core" }

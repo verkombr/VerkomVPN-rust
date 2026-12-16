@@ -24,12 +24,15 @@ mod log;
 mod pipe;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod runner;
-// o corpo do servico (3c) so' existe no Windows
+// o corpo do servico so' existe no Windows
 #[cfg(windows)]
 mod scm;
 #[cfg(windows)]
-#[allow(dead_code)] // 3c-2b liga o main aqui
+mod selftest;
+#[cfg(windows)]
 mod server;
+#[cfg(windows)]
+mod svc;
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -66,11 +69,24 @@ fn main() {
                 std::process::exit(1);
             }
         },
-        // 3c-2b: selftest e o proprio servico
-        _ => {
-            eprintln!("VerkomVPN-Service: corpo do servico ainda nao portado");
-            std::process::exit(3);
+        args::Command::Selftest => {
+            // Python: `sys.exit(selftest())` — 0 = ok, erro = traceback
+            match selftest::run() {
+                Ok(()) => std::process::exit(0),
+                Err(e) => {
+                    eprintln!("VerkomVPN-Service: selftest falhou: {e}");
+                    std::process::exit(1);
+                }
+            }
         }
+        // sem args: roda como servico (Python `start_service(...)`)
+        args::Command::RunService => match svc::run() {
+            Ok(()) => {}
+            Err(e) => {
+                eprintln!("VerkomVPN-Service: erro no serviço: {e}");
+                std::process::exit(1);
+            }
+        },
     }
     #[cfg(not(windows))]
     {

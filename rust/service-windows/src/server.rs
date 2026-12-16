@@ -19,7 +19,7 @@ use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleO
 use windows::Win32::System::IO::CancelIoEx;
 
 use crate::log::Log;
-use crate::pipe::{self, OverlappedPipe};
+use crate::pipe::{self, OverlappedPipe, SendHandle};
 use crate::runner::PipeRunner;
 use verkomvpn_core::protocol::{encode, LineReader};
 use verkomvpn_core::servicecore::{RfArgs, ServiceCore, StdTimerFactory};
@@ -68,17 +68,19 @@ fn make_runner(argv: &[String], args: RfArgs, log: Arc<Log>) -> Result<PipeRunne
 /// Atende clientes em sequencia ate o servico parar (Python `Server`).
 pub struct Server {
     /// Manual-reset: uma vez setado, `stopping()` fica `true` para sempre.
-    stop_event: HANDLE,
+    stop_event: SendHandle,
     /// Handle do pipe aberto pelo `run` (para `stop` destravar a leitura).
-    handle: Mutex<Option<HANDLE>>,
+    handle: Mutex<Option<SendHandle>>,
     log: Arc<Log>,
 }
 
 impl Server {
     pub fn new(log: Arc<Log>) -> io::Result<Self> {
         // Python: win32event.CreateEvent(None, True, False, None)
-        let stop_event = unsafe { CreateEventW(None, true, false, None) }
-            .map_err(|_| io::Error::last_os_error())?;
+        let stop_event = SendHandle(
+            unsafe { CreateEventW(None, true, false, None) }
+                .map_err(|_| io::Error::last_os_error())?,
+        );
         Ok(Self {
             stop_event,
             handle: Mutex::new(None),
@@ -88,16 +90,16 @@ impl Server {
 
     /// Pede a parada e destrava a leitura atual (Python `Server.stop`).
     pub fn stop(&self) {
-        let _ = unsafe { SetEvent(self.stop_event) };
+        let _ = unsafe { SetEvent(self.stop_event.0) };
         let h = *self.handle.lock().unwrap();
         if let Some(h) = h {
-            let _ = unsafe { CancelIoEx(h, None) };
+            let _ = unsafe { CancelIoEx(h.0, None) };
         }
     }
 
     /// O servico esta' parando? (Python `Server.stopping`).
     fn stopping(&self) -> bool {
-        let which = unsafe { WaitForMultipleObjects(&[self.stop_event], FALSE, 0) };
+        let which = unsafe { WaitForMultipleObjects(&[self.stop_event.0], FALSE, 0) };
         which == WAIT_OBJECT_0
     }
 
@@ -111,7 +113,7 @@ impl Server {
             }
         };
         let h = conn.handle();
-        *self.handle.lock().unwrap() = Some(h);
+        *self.handle.lock().unwrap() = Some(SendHandle(h));
         self.serve_loop(&conn, h);
         // Python `finally`: fecha o handle do pipe
         *self.handle.lock().unwrap() = None;
@@ -125,7 +127,7 @@ impl Server {
             if self.stopping() {
                 break;
             }
-            let client = match pipe::wait_client(h, self.stop_event) {
+            let client = match pipe::wait_client(h, self.stop_event.0) {
                 Ok(true) => true,
                 Ok(false) => break,
                 Err(e) => {
