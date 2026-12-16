@@ -18,6 +18,11 @@ rustls-pki-types.workspace = true
 rustls-native-certs.workspace = true
 nix.workspace = true
 
+# so' no Windows (ShellExecuteW da atualizacao; -D warnings acusaria
+# dependencia inutil em qualquer outro target)
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
 [dev-dependencies]
 sha2.workspace = true
 tempfile.workspace = true

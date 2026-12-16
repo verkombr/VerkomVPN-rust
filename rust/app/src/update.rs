@@ -1,18 +1,26 @@
-//! "Verificar atualizações agora" (Linux) — download real e instalador.
+//! "Verificar atualizações agora" — download real e instalador.
 //!
 //! A logica (API do GitHub, comparacao de versoes, checksum) vive em
 //! `verkomvpn_core::updates`; este modulo agrega o que so' existe no app:
-//! HTTP com as raizes de confianca do sistema, pasta de download privada
-//! (0700) e a instalacao via `pkexec apt-get install -y` — o mesmo modelo
-//! de pedido de privilegio que o app ja' usa para conectar (decisao do
-//! usuario, opcao 2: mesmo comportamento do Python, sem excecao a spec).
+//! HTTP com as raizes de confianca do sistema, a pasta de download e o
+//! passo de instalar de cada sistema:
+//!
+//! - **Linux** (Python `linux/app.py`): pasta privada (0700) e
+//!   `pkexec apt-get install -y` — o mesmo modelo de pedido de privilegio
+//!   que o app ja' usa para conectar (decisao do usuario, opcao 2: mesmo
+//!   comportamento do Python, sem excecao a spec).
+//! - **Windows** (Python `windows/app.py`): `%LOCALAPPDATA%\VerkomVPN\updates`
+//!   e `os.startfile(path, "open", "/SILENT /SUPPRESSMSGBOXES /NORESTART")`
+//!   — ShellExecute com verbo "open": a elevacao (UAC) segue o manifesto
+//!   do instalador Inno, o app NUNCA roda elevado (regra 5); o instalador
+//!   fecha o app, atualiza e reabre o app.
 //!
 //! Garantias (regra 9 do RUST-PORT):
-//! - baixar o .deb e o SHA256SUMS SOMENTE de
+//! - baixar o pacote e o SHA256SUMS SOMENTE de
 //!   `https://github.com/verkombr/VerkomVPN/releases/download/`
 //!   (a consulta de versao vai a `api.github.com`);
 //! - conferir o SHA-256 contra o SHA256SUMS ANTES de instalar;
-//! - cancelar a senha do pkexec (126/127) nao quebra o app.
+//! - cancelar a senha do pkexec (126/127) ou o UAC nao quebra o app.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -35,9 +43,20 @@ pub enum UpdateOutcome {
     Installed,
     /// pkexec 126/127: o usuario cancelou o prompt de senha.
     Cancelled,
+    /// Windows: o instalador abriu (UAC aceito). Ele fecha o app,
+    /// atualiza e reabre o app (Python: `QTimer.singleShot(1500, app.quit)`).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    InstallerLaunched,
     /// Falha, com a mensagem para a linha de status.
     Failed(String),
 }
+
+/// Argumentos fixos do instalador Inno no Windows (Python
+/// `os.startfile(path, "open", "/SILENT /SUPPRESSMSGBOXES /NORESTART")`):
+/// instalacao silenciosa, sem caixas de mensagem e sem reinicio.
+/// (fora do Windows, so' os testes usam — `any(windows, test)`)
+#[cfg(any(windows, test))]
+pub const INSTALLER_ARGS: &str = "/SILENT /SUPPRESSMSGBOXES /NORESTART";
 
 /// Rede real (producao). O `Agent` e' montado uma unica vez: raizes de
 /// confianca do sistema (bundle da distro, como o .deb espera) e o
@@ -131,7 +150,62 @@ pub fn update_dir() -> PathBuf {
     dir
 }
 
-/// Baixa o .deb e o SHA256SUMS, confere o SHA-256 e instala.
+/// Pasta de atualizacao no Windows (Python
+/// `os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+/// "VerkomVPN", "updates")`). Fora do Windows so' os testes usam.
+#[cfg(any(windows, test))]
+pub fn windows_update_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(std::env::home_dir)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("VerkomVPN").join("updates");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Python `os.startfile(path, "open", INSTALLER_ARGS)`: ShellExecute com o
+/// verbo "open" — a elevacao segue o manifesto do instalador (UAC); o app
+/// proprio nunca roda elevado (regra 5). O Inno fecha o app, atualiza e
+/// reabre o app. `HINSTANCE <= 32` e' erro (5 = o usuario cancelou o UAC).
+#[cfg(windows)]
+pub fn run_installer(path: &Path) -> UpdateOutcome {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let exe = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<u16>>();
+    let verb = "open"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<u16>>();
+    let args = INSTALLER_ARGS
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<u16>>();
+    let r = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            exe.as_ptr(),
+            args.as_ptr(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if r as i32 > 32 {
+        UpdateOutcome::InstallerLaunched
+    } else {
+        UpdateOutcome::Failed(format!(
+            "não foi possível abrir o instalador (código do Windows {r})"
+        ))
+    }
+}
+
+/// Baixa o pacote (`.deb` ou instalador) e o SHA256SUMS, confere o SHA-256 e instala.
 ///
 /// `install` e' o executor do `pkexec` (injetado: o teste conta chamadas
 /// para provar que SHA errado NUNCA chega ao instalador). As URLs
@@ -261,9 +335,9 @@ mod tests {
         h.finalize().iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    fn info_with(asset_url: &str) -> UpdateInfo {
+    fn info_with(asset: &str, asset_url: &str) -> UpdateInfo {
         let mut assets = BTreeMap::new();
-        assets.insert(core_updates::ASSET_DEB.to_string(), asset_url.to_string());
+        assets.insert(asset.to_string(), asset_url.to_string());
         assets.insert(
             core_updates::SUMS_NAME.to_string(),
             format!("{BASE}{}", core_updates::SUMS_NAME),
@@ -323,7 +397,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let out = download_and_install(
             &fake,
-            &info_with(&format!("{BASE}{}", core_updates::ASSET_DEB)),
+            &info_with(
+                core_updates::ASSET_DEB,
+                &format!("{BASE}{}", core_updates::ASSET_DEB),
+            ),
             core_updates::ASSET_DEB,
             d.path(),
             &|| {},
@@ -362,7 +439,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let out = download_and_install(
             &fake,
-            &info_with(&format!("{BASE}{}", core_updates::ASSET_DEB)),
+            &info_with(
+                core_updates::ASSET_DEB,
+                &format!("{BASE}{}", core_updates::ASSET_DEB),
+            ),
             core_updates::ASSET_DEB,
             d.path(),
             &|| {},
@@ -394,7 +474,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let out = download_and_install(
             &fake,
-            &info_with("https://evil.example/verkomvpn_latest_all.deb"),
+            &info_with(
+                core_updates::ASSET_DEB,
+                "https://evil.example/verkomvpn_latest_all.deb",
+            ),
             core_updates::ASSET_DEB,
             d.path(),
             &|| {},
@@ -410,6 +493,64 @@ mod tests {
         assert!(!called.load(Ordering::SeqCst), "instalador rodou");
         // nem o SHA256SUMS foi baixado: a checagem vem ANTES de qualquer fetch
         assert!(fake.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn installer_args_match_python() {
+        assert_eq!(INSTALLER_ARGS, "/SILENT /SUPPRESSMSGBOXES /NORESTART");
+    }
+
+    #[test]
+    fn windows_update_dir_uses_localappdata() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("LOCALAPPDATA", tmp.path());
+        let d = windows_update_dir();
+        std::env::remove_var("LOCALAPPDATA");
+        assert_eq!(d, tmp.path().join("VerkomVPN").join("updates"));
+        assert!(d.is_dir());
+    }
+
+    #[test]
+    fn windows_download_flow_runs_installer_after_verified() {
+        // mesmo fluxo do .deb, com o asset do Windows: o instalador so' e'
+        // executado DEPOIS do download verificado contra o SHA256SUMS
+        let payload = b"instalador";
+        let mut files = HashMap::new();
+        files.insert(
+            format!("{BASE}{}", core_updates::SUMS_NAME),
+            format!("{}  {}\n", sha256_hex(payload), core_updates::ASSET_WINDOWS).into_bytes(),
+        );
+        files.insert(
+            format!("{BASE}{}", core_updates::ASSET_WINDOWS),
+            payload.to_vec(),
+        );
+        let fake = Fake {
+            files,
+            calls: Mutex::new(Vec::new()),
+        };
+        let (called, path) = recorder();
+        let d = tempfile::tempdir().unwrap();
+        let out = download_and_install(
+            &fake,
+            &info_with(
+                core_updates::ASSET_WINDOWS,
+                &format!("{BASE}{}", core_updates::ASSET_WINDOWS),
+            ),
+            core_updates::ASSET_WINDOWS,
+            d.path(),
+            &|| {},
+            &|p| {
+                called.store(true, Ordering::SeqCst);
+                *path.lock().unwrap() = p.to_path_buf();
+                UpdateOutcome::InstallerLaunched
+            },
+        );
+        assert_eq!(out, UpdateOutcome::InstallerLaunched);
+        assert!(called.load(Ordering::SeqCst));
+        assert!(path
+            .lock()
+            .unwrap()
+            .ends_with("9.9.9-VerkomVPN-Setup-latest.exe"));
     }
 
     #[test]

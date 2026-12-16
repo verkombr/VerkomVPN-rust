@@ -1467,34 +1467,59 @@ impl AppState {
             self.status = "Desconecte a VPN antes de atualizar.".into();
             return;
         }
+        #[cfg(not(windows))]
         if !backend::using_helper() {
             // app sem o helper (codigo-fonte): mostra onde baixar e para
             // (Python `Gtk.UriLauncher(info.page)`); nao instala
             crate::update::open_page(&info.page);
             return;
         }
+        // Windows: o Python usava `sys.frozen` (PyInstaller); o binario
+        // Rust ja' e' o produto final, entao' sempre segue o fluxo.
         self.update_running = true;
         self.status = format!("Baixando a versão {}…", info.version);
         let f = self.update_fetcher.clone();
         let loop_ = self.loop_.clone();
         let loop2 = loop_.clone();
         std::thread::spawn(move || {
-            // pasta nova e privada por atualizacao (0700)
-            let dir = crate::update::update_dir();
-            let out = crate::update::download_and_install(
-                f.as_ref(),
-                &info,
-                core_updates::ASSET_DEB,
-                &dir,
-                &move || {
-                    // "Instalando…" aparece DEPOIS do download, antes do
-                    // pkexec (Python seta o status la no meio do fluxo)
-                    loop2.post_message(Message::Status(
-                        "Instalando (o sistema vai pedir a sua senha)…".into(),
-                    ));
-                },
-                &|p| crate::update::run_pkexec_install(p),
-            );
+            #[cfg(not(windows))]
+            let out = {
+                // pasta nova e privada por atualizacao (0700)
+                let dir = crate::update::update_dir();
+                crate::update::download_and_install(
+                    f.as_ref(),
+                    &info,
+                    core_updates::ASSET_DEB,
+                    &dir,
+                    &move || {
+                        // "Instalando…" aparece DEPOIS do download, antes
+                        // do pkexec (Python seta o status la no meio do fluxo)
+                        loop2.post_message(Message::Status(
+                            "Instalando (o sistema vai pedir a sua senha)…".into(),
+                        ));
+                    },
+                    &|p| crate::update::run_pkexec_install(p),
+                )
+            };
+            #[cfg(windows)]
+            let out = {
+                // Python `windows/app.py`: %LOCALAPPDATA%\VerkomVPN\updates
+                let dir = crate::update::windows_update_dir();
+                crate::update::download_and_install(
+                    f.as_ref(),
+                    &info,
+                    core_updates::ASSET_WINDOWS,
+                    &dir,
+                    &move || {
+                        // status de `_run_installer` (depois do download
+                        // verificado, antes do startfile)
+                        loop2.post_message(Message::Status(
+                            "Abrindo o instalador (o Windows vai pedir permissão)…".into(),
+                        ));
+                    },
+                    &crate::update::run_installer,
+                )
+            };
             loop_.post_message(Message::UpdateFinished(out));
         });
     }
@@ -1513,6 +1538,15 @@ impl AppState {
             // pkexec 126/127 (spec, item 5): o app segue normal
             crate::update::UpdateOutcome::Cancelled => {
                 self.status = "Atualização cancelada.".into();
+            }
+            // Python `QTimer.singleShot(1500, self.app.quit)`: o instalador
+            // fecha o app, atualiza e reabre o app; encerramos 1,5 s depois
+            crate::update::UpdateOutcome::InstallerLaunched => {
+                let loop_ = self.loop_.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    loop_.post_message(Message::TrayQuit);
+                });
             }
             crate::update::UpdateOutcome::Failed(msg) => {
                 self.status = format!("Atualização não concluída: {msg}");
