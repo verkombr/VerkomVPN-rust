@@ -54,6 +54,7 @@ pub fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
     version_re()
         .captures(text.trim())?
         .iter()
+        .skip(1) // o grupo 0 e o match completo
         .map(|g| g.as_ref().and_then(|m| m.as_str().parse().ok()))
         .collect::<Option<Vec<_>>>()
         .map(|v| (v[0], v[1], v[2]))
@@ -280,4 +281,213 @@ pub fn download_verified(
     }
     fs::rename(&tmp, &path).map_err(|e| UpdateError(e.to_string()))?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    const BASE: &str = "https://github.com/verkombr/VerkomVPN/releases/download/v9.9.9/";
+    const PAYLOAD: &[u8] = b"instalador de mentira";
+
+    fn payload_full() -> Vec<u8> {
+        let mut v = Vec::new();
+        for _ in 0..1000 {
+            v.extend_from_slice(PAYLOAD);
+        }
+        v
+    }
+
+    fn sha256_hex(d: &[u8]) -> String {
+        let mut h = Sha256::new();
+        h.update(d);
+        hex_lower(&h.finalize())
+    }
+
+    /// Rede simulada (equivalente do `opener` nos testes Python).
+    #[derive(Default)]
+    struct FakeFetcher {
+        latest: Option<serde_json::Value>,
+        files: HashMap<String, Vec<u8>>,
+        broken: bool,
+    }
+
+    impl Fetcher for FakeFetcher {
+        fn get(&self, url: &str, _timeout: u64, _accept: &str) -> Result<Fetched, UpdateError> {
+            if self.broken {
+                return Err(UpdateError("sem internet".into()));
+            }
+            if url == API_LATEST {
+                let Some(v) = &self.latest else {
+                    return Err(UpdateError("404".into()));
+                };
+                return Ok(Fetched {
+                    body: serde_json::to_vec(v).unwrap(),
+                    content_length: None,
+                });
+            }
+            let Some(body) = self.files.get(url) else {
+                return Err(UpdateError(format!("404 {url}")));
+            };
+            Ok(Fetched {
+                body: body.clone(),
+                content_length: Some(body.len() as u64),
+            })
+        }
+    }
+
+    fn release(tag: &str, assets: &[&str], prerelease: bool) -> serde_json::Value {
+        let list: Vec<serde_json::Value> = assets
+            .iter()
+            .map(|n| {
+                serde_json::json!({
+                    "name": n,
+                    "browser_download_url": format!("{BASE}{n}")
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "tag_name": tag,
+            "html_url": "https://github.com/x",
+            "body": "notas",
+            "prerelease": prerelease,
+            "assets": list
+        })
+    }
+
+    fn fetcher_with(sums_text: &str, payload: Vec<u8>) -> FakeFetcher {
+        let mut files = HashMap::new();
+        files.insert(format!("{BASE}SHA256SUMS"), sums_text.as_bytes().to_vec());
+        files.insert(format!("{BASE}verkomvpn_latest_all.deb"), payload);
+        FakeFetcher {
+            latest: Some(release(
+                "v9.9.9",
+                &["verkomvpn_latest_all.deb", "SHA256SUMS"],
+                false,
+            )),
+            files,
+            broken: false,
+        }
+    }
+
+    #[test]
+    fn version_compare() {
+        assert!(is_newer("v0.10.0", "0.9.9"));
+        assert!(is_newer("1.0.0", "0.99.99"));
+        assert!(!is_newer("v0.4.1", "0.4.1"));
+        assert!(!is_newer("v0.4.0", "0.4.1"));
+        assert!(!is_newer("lixo", "0.4.1"));
+    }
+
+    #[test]
+    fn newer_release_found() {
+        let f = FakeFetcher {
+            latest: Some(release(
+                "v9.9.9",
+                &["verkomvpn_latest_all.deb", "SHA256SUMS"],
+                false,
+            )),
+            ..Default::default()
+        };
+        let info = check(&f, 8).unwrap().unwrap();
+        assert_eq!(info.version, "9.9.9");
+        assert!(info.assets.contains_key("verkomvpn_latest_all.deb"));
+    }
+
+    #[test]
+    fn up_to_date() {
+        let f = FakeFetcher {
+            latest: Some(release(
+                "v0.0.1",
+                &["verkomvpn_latest_all.deb", "SHA256SUMS"],
+                false,
+            )),
+            ..Default::default()
+        };
+        assert!(check(&f, 8).unwrap().is_none());
+    }
+
+    #[test]
+    fn ignores_prerelease_and_foreign_urls() {
+        let f = FakeFetcher {
+            latest: Some(release(
+                "v9.9.9",
+                &["verkomvpn_latest_all.deb", "SHA256SUMS"],
+                true,
+            )),
+            ..Default::default()
+        };
+        assert!(check(&f, 8).unwrap().is_none());
+
+        let mut r = release("v9.9.9", &["verkomvpn_latest_all.deb", "SHA256SUMS"], false);
+        r["assets"].as_array_mut().unwrap().push(serde_json::json!({
+            "name": "evil.exe",
+            "browser_download_url": "https://evil.example/x"
+        }));
+        let f = FakeFetcher {
+            latest: Some(r),
+            ..Default::default()
+        };
+        let info = check(&f, 8).unwrap().unwrap();
+        assert!(!info.assets.contains_key("evil.exe"));
+    }
+
+    #[test]
+    fn network_error() {
+        let f = FakeFetcher {
+            broken: true,
+            ..Default::default()
+        };
+        assert!(check(&f, 8).is_err());
+    }
+
+    fn run_download(
+        sums_text: &str,
+        payload: Vec<u8>,
+        dest: &tempfile::TempDir,
+    ) -> Result<PathBuf, UpdateError> {
+        let f = fetcher_with(sums_text, payload);
+        let info = check(&f, 8).unwrap().unwrap();
+        download_verified(
+            &f,
+            &info,
+            "verkomvpn_latest_all.deb",
+            dest.path(),
+            120,
+            None,
+        )
+    }
+
+    #[test]
+    fn download_ok() {
+        let d = tempfile::tempdir().unwrap();
+        let sha = sha256_hex(&payload_full());
+        let path = run_download(
+            &format!("{sha}  verkomvpn_latest_all.deb\n{}\n", "0".repeat(64)),
+            payload_full(),
+            &d,
+        )
+        .unwrap();
+        assert_eq!(fs::read(path).unwrap(), payload_full());
+    }
+
+    #[test]
+    fn corrupted_download_rejected() {
+        let d = tempfile::tempdir().unwrap();
+        let mut payload = payload_full();
+        payload.push(b'x');
+        let sha = sha256_hex(&payload_full());
+        let e =
+            run_download(&format!("{sha}  verkomvpn_latest_all.deb\n"), payload, &d).unwrap_err();
+        assert!(e.0.contains("SHA256SUMS"));
+        assert_eq!(d.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn missing_from_sums() {
+        let d = tempfile::tempdir().unwrap();
+        let sha = sha256_hex(&payload_full());
+        assert!(run_download(&format!("{sha}  outro.deb\n"), payload_full(), &d).is_err());
+    }
 }

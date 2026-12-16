@@ -69,7 +69,9 @@ pub struct RfArgs {
 fn exit_core(send: &SendFn, state: &Arc<Mutex<CoreState>>, code: i64) {
     let mut st = state.lock().unwrap();
     st.runner = None;
-    st.kill_timer = None;
+    if let Some((_, timer)) = st.kill_timer.take() {
+        timer.cancel();
+    }
     drop(st);
     (send)(&json!({"ev": "exit", "code": code}));
 }
@@ -170,7 +172,9 @@ where
             return;
         };
         if force {
-            st.kill_timer = None;
+            if let Some((_, timer)) = st.kill_timer.take() {
+                timer.cancel();
+            }
             drop(st);
             runner.kill();
             return;
@@ -205,6 +209,11 @@ where
         (id, timer)
     }
 
+    /// Ha um tunel ativo neste momento?
+    pub fn running(&self) -> bool {
+        self.state.lock().unwrap().runner.is_some()
+    }
+
     /// O app fechou (ou caiu): nenhum tunel fica sem dono.
     pub fn client_gone(&self) {
         self.stop(false);
@@ -212,5 +221,244 @@ where
 
     fn error(&self, e: &ProtocolError) {
         (self.send)(&json!({"ev": "error", "msg": e.to_string()}));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    const PIN: &str = "pin-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    fn ok_msg() -> Value {
+        json!({"op": "connect", "host": "vpn.exemplo.com", "port": 4443, "user": "joao.silva", "cert": PIN})
+    }
+
+    #[derive(Default)]
+    struct Counters {
+        written: Vec<String>,
+        interrupts: u32,
+        kills: u32,
+    }
+
+    struct FakeRunner {
+        argv: Vec<String>,
+        on_output: Box<dyn Fn(&str) + Send + Sync>,
+        on_exit: Box<dyn Fn(i64) + Send + Sync>,
+        c: Mutex<Counters>,
+    }
+
+    impl FakeRunner {
+        fn call_output(&self, text: &str) {
+            (self.on_output)(text);
+        }
+        fn call_exit(&self, code: i64) {
+            (self.on_exit)(code);
+        }
+    }
+
+    impl Runner for Arc<FakeRunner> {
+        fn write(&self, text: &str) {
+            self.c.lock().unwrap().written.push(text.to_string());
+        }
+        fn interrupt(&self) {
+            self.c.lock().unwrap().interrupts += 1;
+        }
+        fn kill(&self) {
+            self.c.lock().unwrap().kills += 1;
+        }
+    }
+
+    impl Runner for FakeRunner {
+        fn write(&self, text: &str) {
+            self.c.lock().unwrap().written.push(text.to_string());
+        }
+        fn interrupt(&self) {
+            self.c.lock().unwrap().interrupts += 1;
+        }
+        fn kill(&self) {
+            self.c.lock().unwrap().kills += 1;
+        }
+    }
+
+    struct FakeTimer {
+        fn_: Mutex<Box<dyn Fn() + Send>>,
+        cancelled: Mutex<bool>,
+    }
+
+    impl Timer for Arc<FakeTimer> {
+        fn start(&self) {}
+        fn cancel(&self) {
+            *self.cancelled.lock().unwrap() = true;
+        }
+        fn fire(&self) {
+            (self.fn_.lock().unwrap())();
+        }
+    }
+
+    impl Timer for FakeTimer {
+        fn start(&self) {}
+        fn cancel(&self) {
+            *self.cancelled.lock().unwrap() = true;
+        }
+        fn fire(&self) {
+            (self.fn_.lock().unwrap())();
+        }
+    }
+
+    struct Timers {
+        created: Arc<Mutex<Vec<Arc<FakeTimer>>>>,
+    }
+
+    impl TimerFactory for Timers {
+        fn make(&self, _sec: u64, f: Box<dyn Fn() + Send>) -> Box<dyn Timer> {
+            let t = Arc::new(FakeTimer {
+                fn_: Mutex::new(f),
+                cancelled: Mutex::new(false),
+            });
+            self.created.lock().unwrap().push(t.clone());
+            Box::new(t)
+        }
+    }
+
+    type CoreFactory =
+        Box<dyn Fn(&[String], RfArgs) -> Result<Arc<FakeRunner>, std::io::Error> + Send + Sync>;
+
+    struct Ctx {
+        core: ServiceCore<CoreFactory, Timers>,
+        sent: Arc<Mutex<Vec<Value>>>,
+        runners: Arc<Mutex<Vec<Arc<FakeRunner>>>>,
+        timers: Arc<Mutex<Vec<Arc<FakeTimer>>>>,
+    }
+
+    fn ctx() -> Ctx {
+        let sent: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let runners: Arc<Mutex<Vec<Arc<FakeRunner>>>> = Arc::new(Mutex::new(Vec::new()));
+        let timers: Arc<Mutex<Vec<Arc<FakeTimer>>>> = Arc::new(Mutex::new(Vec::new()));
+        let sent2 = sent.clone();
+        let runners2 = runners.clone();
+        let timers2 = timers.clone();
+        let factory: CoreFactory = Box::new(
+            move |argv: &[String], args: RfArgs| -> Result<Arc<FakeRunner>, std::io::Error> {
+                let r = Arc::new(FakeRunner {
+                    argv: argv.to_vec(),
+                    on_output: args.on_output,
+                    on_exit: args.on_exit,
+                    c: Mutex::new(Counters::default()),
+                });
+                runners2.lock().unwrap().push(r.clone());
+                Ok(r)
+            },
+        );
+        let core = ServiceCore::new(
+            factory,
+            move |m: &Value| sent2.lock().unwrap().push(m.clone()),
+            "C:\\oc\\openconnect.exe",
+            Timers { created: timers2 },
+        );
+        Ctx {
+            core,
+            sent,
+            runners,
+            timers,
+        }
+    }
+
+    fn errors(ctx: &Ctx) -> Vec<String> {
+        ctx.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.get("ev") == Some(&json!("error")))
+            .map(|m| m["msg"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn connect_input_output_exit() {
+        let c = ctx();
+        c.core.handle(&ok_msg());
+        let r = c.runners.lock().unwrap()[0].clone();
+        assert_eq!(r.argv[2], "vpn.exemplo.com:4443");
+        r.call_output("Password: ");
+        c.core.handle(&json!({"op": "input", "text": "segredo\n"}));
+        assert_eq!(r.c.lock().unwrap().written, vec!["segredo\n".to_string()]);
+        r.call_exit(0);
+        assert_eq!(
+            *c.sent.lock().unwrap(),
+            vec![
+                json!({"ev": "output", "text": "Password: "}),
+                json!({"ev": "exit", "code": 0})
+            ]
+        );
+        assert!(!c.core.running());
+    }
+
+    #[test]
+    fn rejects_bad_requests() {
+        let c = ctx();
+        c.core.handle(&json!({"op": "connect", "host": "vpn.exemplo.com", "port": 4443, "user": "--script=calc.exe", "cert": PIN}));
+        c.core.handle(&json!({"op": "input", "text": "x\n"}));
+        c.core.handle(&json!({"op": "formatar_c"}));
+        assert!(c.runners.lock().unwrap().is_empty());
+        assert_eq!(errors(&c).len(), 3);
+    }
+
+    #[test]
+    fn only_one_tunnel() {
+        let c = ctx();
+        c.core.handle(&ok_msg());
+        c.core.handle(&ok_msg());
+        assert_eq!(c.runners.lock().unwrap().len(), 1);
+        assert!(errors(&c)[0].contains("já existe"));
+    }
+
+    #[test]
+    fn stop_logout_then_kill() {
+        let c = ctx();
+        c.core.handle(&ok_msg());
+        let r = c.runners.lock().unwrap()[0].clone();
+        c.core.handle(&json!({"op": "stop", "force": false}));
+        let cc = r.c.lock().unwrap();
+        assert_eq!((cc.interrupts, cc.kills), (1, 0));
+        drop(cc);
+        c.timers.lock().unwrap()[0].fire();
+        assert_eq!(r.c.lock().unwrap().kills, 1);
+    }
+
+    #[test]
+    fn stop_force_kills_now() {
+        let c = ctx();
+        c.core.handle(&ok_msg());
+        c.core.handle(&json!({"op": "stop", "force": true}));
+        assert_eq!(c.runners.lock().unwrap()[0].c.lock().unwrap().kills, 1);
+    }
+
+    #[test]
+    fn exit_cancels_pending_kill() {
+        let c = ctx();
+        c.core.handle(&ok_msg());
+        let r = c.runners.lock().unwrap()[0].clone();
+        c.core.handle(&json!({"op": "stop", "force": false}));
+        r.call_exit(0);
+        assert!(*c.timers.lock().unwrap()[0].cancelled.lock().unwrap());
+    }
+
+    #[test]
+    fn client_gone_stops_tunnel() {
+        let c = ctx();
+        c.core.handle(&ok_msg());
+        c.core.client_gone();
+        assert_eq!(c.runners.lock().unwrap()[0].c.lock().unwrap().interrupts, 1);
+    }
+
+    #[test]
+    fn ping() {
+        let c = ctx();
+        c.core.handle(&json!({"op": "ping"}));
+        let sent = c.sent.lock().unwrap();
+        assert_eq!(sent.last().unwrap()["ev"], "pong");
+        assert_eq!(sent.last().unwrap()["running"], false);
     }
 }

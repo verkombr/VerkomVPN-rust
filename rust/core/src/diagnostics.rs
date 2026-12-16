@@ -145,3 +145,93 @@ pub fn tail(path: &str, max_bytes: u64) -> String {
         ),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    // Diagnostico nunca pode levar enderecos, usuarios, nomes de clientes ou hashes.
+    const LOG: &str = "Link 1: testando vpn1.exemplo.gov.br:4443…\n\
+                       Certificado de 203.0.113.30:10443 registrado: \
+                       2d00b989a21de1fa5bf8eff7a928656502f609220b10e00037888a15ba0a2bc7\n\
+                       conectando a vpn1.exemplo.gov.br:4443 como joao.silva\n\
+                       Password: ********\n\
+                       Got Legacy IP address 10.212.134.14\n\
+                       Got IPv6 route 2001:db8:85a3:0:0:8a2e:370:7334\n\
+                       ✅ Conectado — Prefeitura Exemplo (link 1)\n\
+                       OpenConnect version v9.21-32 GnuTLS 3.8.11\n";
+
+    fn profiles() -> Map<String, Value> {
+        json!({
+            "Prefeitura Exemplo": {
+                "gateways": ["vpn1.exemplo.gov.br:4443", "203.0.113.30:10443"],
+                "user": "joao.silva"
+            },
+            "EVE": {"gateways": ["eve.cliente.net"], "user": "ab"}
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    }
+
+    fn built() -> String {
+        let settings = json!({"Motor padrão": "OpenConnect"});
+        build(
+            LOG,
+            &profiles(),
+            &[("service.log", "eve.cliente.net ok")],
+            settings.as_object().unwrap(),
+            Some("Teste 1.0"),
+        )
+    }
+
+    #[test]
+    fn nothing_sensitive_leaks() {
+        let out = built().to_lowercase();
+        for secret in [
+            "vpn1.exemplo.gov.br",
+            "203.0.113.30",
+            "10.212.134.14",
+            "joao.silva",
+            "prefeitura exemplo",
+            "eve.cliente.net",
+            "2001:db8",
+            "2d00b989a21de1fa5bf8eff7a928656502f609220b10e00037888a15ba0a2bc7",
+        ] {
+            assert!(!out.contains(secret), "{secret}");
+        }
+    }
+
+    #[test]
+    fn useful_info_kept() {
+        let out = built();
+        for keep in [
+            "VerkomVPN",
+            "Teste 1.0",
+            "Conexões cadastradas: 2",
+            "Motor padrão: OpenConnect",
+            "<gateway>",
+            "<usuario>",
+            "<conexao>",
+            "x.x.x.x",
+            "Password: ********",
+            "v9.21-32",
+            "3.8.11",
+            "===== service.log =====",
+        ] {
+            assert!(out.contains(keep), "{keep}");
+        }
+    }
+
+    #[test]
+    fn short_values_not_replaced_everywhere() {
+        // usuario "ab" e curto demais: substituir quebraria o texto todo
+        assert!(built().contains("Password"));
+    }
+
+    #[test]
+    fn tail_missing_file() {
+        assert!(tail("/nao/existe.log", 60_000).contains("não foi possível ler"));
+    }
+}

@@ -157,3 +157,106 @@ pub fn validate_input(msg: &Value) -> Result<String, ProtocolError> {
     }
     Ok(text.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const PIN: &str = "pin-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    fn ok_msg() -> Value {
+        json!({"op": "connect", "host": "vpn.exemplo.com", "port": 4443, "user": "joao.silva", "cert": PIN})
+    }
+
+    #[test]
+    fn line_reader_handles_partial_chunks() {
+        let mut r = LineReader::new();
+        let mut data = encode(&json!({"op": "ping"}));
+        data.extend(encode(&json!({"op": "stop", "force": true})));
+        assert!(r.feed(&data[..5]).unwrap().is_empty());
+        assert_eq!(
+            r.feed(&data[5..]).unwrap(),
+            vec![json!({"op": "ping"}), json!({"op": "stop", "force": true})]
+        );
+    }
+
+    #[test]
+    fn line_reader_rejects_garbage() {
+        assert!(LineReader::new().feed(b"{nao e json\n").is_err());
+        assert!(LineReader::new().feed(b"[1,2]\n").is_err());
+        let big = "x".repeat(MAX_LINE + 1).into_bytes();
+        assert!(LineReader::new().feed(&big).is_err());
+    }
+
+    #[test]
+    fn validate_connect_ok_and_bad() {
+        assert_eq!(
+            validate_connect(&ok_msg()).unwrap(),
+            (
+                "vpn.exemplo.com".to_string(),
+                4443,
+                "joao.silva".to_string(),
+                PIN.to_string()
+            )
+        );
+        let bad: Vec<Value> = vec![
+            json!({"op": "connect", "host": "-c", "port": 4443, "user": "u", "cert": PIN}),
+            json!({"op": "connect", "host": "a b", "port": 4443, "user": "u", "cert": PIN}),
+            json!({"op": "connect", "host": "h", "port": "443", "user": "u", "cert": PIN}),
+            json!({"op": "connect", "host": "h", "port": true, "user": "u", "cert": PIN}),
+            json!({"op": "connect", "host": "h", "port": 0, "user": "u", "cert": PIN}),
+            json!({"op": "connect", "host": "h", "port": 70000, "user": "u", "cert": PIN}),
+            json!({"op": "connect", "host": "h", "port": 443, "user": "--script=x", "cert": PIN}),
+            json!({"op": "connect", "host": "h", "port": 443, "user": "", "cert": PIN}),
+            json!({"op": "connect", "host": "h", "port": 443, "user": "u", "cert": "a".repeat(64)}),
+            json!({"op": "connect", "host": "h", "port": 443, "user": "u", "cert": format!("{PIN} --script=x")}),
+            json!({"op": "connect"}),
+        ];
+        for msg in &bad {
+            assert!(validate_connect(msg).is_err(), "{msg}");
+        }
+    }
+
+    #[test]
+    fn argv_is_fixed() {
+        assert_eq!(
+            openconnect_argv(
+                "C:\\oc\\openconnect.exe",
+                "vpn.exemplo.com",
+                4443,
+                "joao",
+                PIN
+            ),
+            vec![
+                "C:\\oc\\openconnect.exe",
+                "--protocol=fortinet",
+                "vpn.exemplo.com:4443",
+                "--user",
+                "joao",
+                "--servercert",
+                PIN,
+                "--reconnect-timeout",
+                "30"
+            ]
+        );
+    }
+
+    #[test]
+    fn validate_input_blocks_control_chars() {
+        assert_eq!(
+            validate_input(&json!({"text": "123456\n"})).unwrap(),
+            "123456\n"
+        );
+        let bad: Vec<Value> = vec![
+            json!({"text": "\u{03}"}),
+            json!({"text": "a\u{1c}b"}),
+            json!({"text": "\r\n"}),
+            json!({"text": 5}),
+            json!({"text": "x".repeat(5000)}),
+        ];
+        for msg in &bad {
+            assert!(validate_input(msg).is_err(), "{msg}");
+        }
+    }
+}
