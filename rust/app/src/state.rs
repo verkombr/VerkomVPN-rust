@@ -29,15 +29,11 @@ pub struct CertPrompt {
     pub new: String,
     /// Responde uma unica vez (`None` depois); `Arc` para o `Message`
     /// ser `Clone` (exigencia do iced).
-    // `#[allow(dead_code)]`: a tela do dialogo chega no proximo commit.
-    #[allow(dead_code)]
     pub answer: Arc<Mutex<Option<CertAnswer>>>,
 }
 
 impl CertPrompt {
     /// Entrega a resposta (aceitar/recusar) a quem fez a pergunta.
-    // `#[allow(dead_code)]`: chamada pela tela quando o dialogo existir.
-    #[allow(dead_code)]
     pub fn respond(&self, accept: bool) {
         if let Some(f) = self.answer.lock().unwrap().take() {
             f(accept);
@@ -80,6 +76,29 @@ pub enum Message {
     WindowEvent(iced::window::Id, iced::window::Event),
     /// O tema do sistema mudou (opcao "Sistema").
     SystemTheme(iced::theme::Mode),
+    /// Campo "Buscar cliente…" da lista de conexões.
+    SearchChanged(String),
+    /// Linha da lista clicada: preenche usuario/senha/persistente
+    /// (Python `_on_row_selected`).
+    ProfileSelected(String),
+    /// Campo de usuário do cartão de acesso.
+    UserField(String),
+    /// Campo de senha do cartão de acesso.
+    PwField(String),
+    /// Checkbox "Salvar senha" (chaveiro do sistema).
+    RememberToggled(bool),
+    /// Checkbox "Reconectar se cair" (conexão persistente).
+    PersistToggled(bool),
+    /// Botão "Conectar/Desconectar" (Python `_on_connect_clicked`).
+    ConnectClicked,
+    /// Caixa "Insira o token": código digitado no campo.
+    TokenChanged(String),
+    /// Caixa "Insira o token": "Enviar" (ou Enter) — manda o código (regra 4).
+    TokenSend,
+    /// Caixa "Insira o token": "Cancelar" — encerra na hora (regra 4).
+    TokenCancel,
+    /// Diálogo de certificado: "Cancelar" (padrão) ou "Confiar e conectar".
+    CertAnswer(bool),
     /// Bandeja "Mostrar": trazer a janela de volta.
     TrayShow,
     /// Bandeja "Conectar na última": ultima conexao da config.
@@ -111,6 +130,18 @@ impl fmt::Debug for Message {
                 f.debug_tuple("WindowEvent").field(id).field(ev).finish()
             }
             Message::SystemTheme(_) => f.write_str("SystemTheme"),
+            Message::SearchChanged(t) => f.debug_tuple("SearchChanged").field(t).finish(),
+            Message::ProfileSelected(n) => f.debug_tuple("ProfileSelected").field(n).finish(),
+            Message::UserField(t) => f.debug_tuple("UserField").field(t).finish(),
+            Message::PwField(_) => f.write_str("PwField"),
+            Message::RememberToggled(v) => f.debug_tuple("RememberToggled").field(v).finish(),
+            Message::PersistToggled(v) => f.debug_tuple("PersistToggled").field(v).finish(),
+            Message::ConnectClicked => f.write_str("ConnectClicked"),
+            // o código de token e' secreto: nao entra no Debug (regra 7)
+            Message::TokenChanged(_) => f.write_str("TokenChanged"),
+            Message::TokenSend => f.write_str("TokenSend"),
+            Message::TokenCancel => f.write_str("TokenCancel"),
+            Message::CertAnswer(a) => f.debug_tuple("CertAnswer").field(a).finish(),
             Message::TrayShow => f.write_str("TrayShow"),
             Message::TrayConnectLast => f.write_str("TrayConnectLast"),
             Message::TrayConnect(n) => f.debug_tuple("TrayConnect").field(n).finish(),
@@ -219,6 +250,21 @@ pub struct AppState {
     pub theme_choice: crate::theme::Choice,
     /// Modo do sistema (para `Choice::System`); via `theme_changes`.
     pub system_mode: iced::theme::Mode,
+    /// Cliente selecionado na lista (o cartão de acesso o espelha).
+    pub selected: Option<String>,
+    /// Filtro do campo "Buscar cliente…".
+    pub search: String,
+    /// Cartão de acesso: usuario e senha digitados.
+    pub user_field: String,
+    pub pw_field: String,
+    /// Checkbox "Salvar senha" (o chaveiro do sistema).
+    pub remember: bool,
+    /// Checkbox "Reconectar se cair" (conexão persistente).
+    pub persist: bool,
+    /// Caixa "Insira o token": código digitado (Enter envia, "Cancelar" encerra).
+    pub token_field: String,
+    /// Chaveiro disponivel? (decide se "Salvar senha" fica ativo).
+    pub keyring: bool,
 }
 
 impl AppState {
@@ -235,6 +281,7 @@ impl AppState {
             let _ = config.save(); // cria o arquivo 0600 na primeira execucao
         }
         let status = format!("{} conexoes.", config.profiles().len());
+        let keyring = crate::secrets::keyring_available();
         Self {
             loop_: UiLoop::new(),
             theme_choice: crate::theme::Choice::from_config(
@@ -254,6 +301,14 @@ impl AppState {
             quitting: false,
             pending_show: false,
             system_mode: iced::theme::Mode::default(),
+            selected: None,
+            search: String::new(),
+            user_field: String::new(),
+            pw_field: String::new(),
+            remember: keyring,
+            persist: false,
+            token_field: String::new(),
+            keyring,
         }
     }
 
@@ -281,6 +336,15 @@ impl AppState {
             quitting: false,
             pending_show: false,
             system_mode: iced::theme::Mode::default(),
+            selected: None,
+            search: String::new(),
+            user_field: String::new(),
+            pw_field: String::new(),
+            // teste: chaveiro desativado (o app segue pedindo a senha)
+            remember: false,
+            persist: false,
+            token_field: String::new(),
+            keyring: false,
         }
     }
 
@@ -319,6 +383,114 @@ impl AppState {
             Message::TrayConnect(name) => self.tray_connect(Some(name.as_str())),
             Message::TrayDisconnect => self.disconnect(),
             Message::TrayQuit => self.teardown(),
+            Message::SearchChanged(t) => self.search = t,
+            Message::ProfileSelected(n) => self.select_profile(&n),
+            Message::UserField(t) => self.user_field = t,
+            Message::PwField(t) => self.pw_field = t,
+            Message::RememberToggled(v) => self.remember = v,
+            Message::PersistToggled(v) => self.persist = v,
+            Message::ConnectClicked => self.connect_clicked(),
+            Message::TokenChanged(t) => self.token_field = t,
+            Message::TokenSend => {
+                let code = std::mem::take(&mut self.token_field);
+                self.send_token(&code);
+            }
+            Message::TokenCancel => self.cancel_token(),
+            Message::CertAnswer(a) => self.answer_cert(a),
+        }
+    }
+
+    /// Nomes visiveis na lista: ordenados por minúsculas + filtro da busca
+    /// (Python `_reload_list` + `_filter_row`).
+    pub fn visible_profiles(&self) -> Vec<String> {
+        let q = self.search.trim().to_lowercase();
+        let mut names: Vec<String> = self
+            .config
+            .profiles()
+            .keys()
+            .filter(|n| q.is_empty() || n.to_lowercase().contains(&q))
+            .cloned()
+            .collect();
+        names.sort_by_key(|n| n.to_lowercase());
+        names
+    }
+
+    /// Segunda linha de cada linha da lista, na mesma ordem dos tags do
+    /// Python (`_reload_list`): N links · persistente · motor · última usada.
+    pub fn profile_tags(&self, name: &str) -> String {
+        let profiles = self.config.profiles();
+        let Some(p) = profiles.get(name) else {
+            return String::new();
+        };
+        let n = p
+            .get("gateways")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
+        let mut tags = vec![format!("{n} link{}", if n == 1 { "" } else { "s" })];
+        if p.get("persistent")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            tags.push("persistente".into());
+        }
+        let engine = p.get("engine").and_then(|v| v.as_str()).unwrap_or("");
+        if verkomvpn_core::ENGINES.contains(&engine) && engine != self.config.default_engine() {
+            tags.push(engine_label(engine).to_string());
+        }
+        if self.last_profile().as_deref() == Some(name) {
+            tags.push("última usada".into());
+        }
+        tags.join(" · ")
+    }
+
+    /// Python `_on_row_selected`: espelha usuario, senha (do chaveiro) e
+    /// persistente no cartão de acesso e mostra "N links" no status.
+    fn select_profile(&mut self, name: &str) {
+        let Some(p) = self.config.profiles().get(name).cloned() else {
+            self.selected = None;
+            return;
+        };
+        let user = p.get("user").and_then(|v| v.as_str()).unwrap_or("");
+        self.selected = Some(name.to_string());
+        self.user_field = user.to_string();
+        self.pw_field = self.pwds.get(name, user).unwrap_or_default();
+        self.persist = p
+            .get("persistent")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let n = p
+            .get("gateways")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
+        self.status = format!("{name}: {n} link{}", if n > 1 { "s" } else { "" });
+    }
+
+    /// Botão "Conectar/Desconectar" (Python `_on_connect_clicked`): com
+    /// sessao ativa, desconecta; sem seleção ou com campos vazios, avisa;
+    /// senao conecta o cliente selecionado com os campos do cartão.
+    pub fn connect_clicked(&mut self) {
+        if self.session.is_some() {
+            self.disconnect();
+            return;
+        }
+        let Some(name) = self.selected.clone() else {
+            self.status = "Selecione um cliente.".into();
+            return;
+        };
+        let user = self.user_field.trim().to_string();
+        if user.is_empty() || self.pw_field.is_empty() {
+            self.status = "Informe usuário e senha.".into();
+            return;
+        }
+        if !gateway::user_re().is_match(&user) {
+            self.status = "Usuário inválido.".into();
+            return;
+        }
+        let pw = self.pw_field.clone();
+        if let Err(e) = self.connect(&name, &user, &pw, self.remember, self.persist) {
+            // no erro de motor o `connect` ja' setou status/log; aqui so'
+            // cobre o resto (ex.: falha ao salvar a config)
+            self.status = e;
         }
     }
 
@@ -411,8 +583,6 @@ impl AppState {
     }
 
     /// Envia o token digitado na caixa "Insira o token".
-    // `#[allow(dead_code)]`: chamado pelo botao da caixa, proximo commit.
-    #[allow(dead_code)]
     pub fn send_token(&mut self, code: &str) {
         if let Some(s) = self.token.clone() {
             self.token = None;
@@ -422,8 +592,6 @@ impl AppState {
     }
 
     /// "Cancelar" no token: encerra a conexao na hora (regra 4).
-    // `#[allow(dead_code)]`: chamado pelo botao da caixa, proximo commit.
-    #[allow(dead_code)]
     pub fn cancel_token(&mut self) {
         self.token = None;
         if let Some(s) = self.session.clone() {
@@ -432,8 +600,6 @@ impl AppState {
     }
 
     /// Responde a pergunta de certificado alterado (regra 3).
-    // `#[allow(dead_code)]`: chamado pelo dialogo, proximo commit.
-    #[allow(dead_code)]
     pub fn answer_cert(&mut self, accept: bool) {
         if let Some(p) = self.cert.clone() {
             self.cert = None;
@@ -711,7 +877,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut st = state_in(tmp.path());
         st.config.data["last"] = json!("Cliente Exemplo");
-        st.session = Some(session_test::dummy_session());
+        st.session = Some(session_test::dummy_session(st.loop_.clone()));
         let antes = st.status.clone();
         st.apply(Message::TrayConnectLast);
         assert_eq!(st.status, antes);
@@ -760,7 +926,7 @@ mod tests {
     fn finished_clears_token_and_cert_prompts() {
         let tmp = tempfile::tempdir().unwrap();
         let mut st = state_in(tmp.path());
-        st.token = Some(session_test::dummy_session());
+        st.token = Some(session_test::dummy_session(st.loop_.clone()));
         st.cert = Some(CertPrompt {
             key: "k".into(),
             old: "o".into(),
@@ -779,7 +945,9 @@ mod tests {
         use super::*;
         use verkomvpn_core::ENGINE_OPENCONNECT;
 
-        pub fn dummy_session() -> Arc<Session> {
+        /// `loop_` compartilhado: os `finished/status` da sessao chegam no
+        /// estado (o `stop` deles e' o que a tela do token exerce).
+        pub fn dummy_session(loop_: Arc<UiLoop>) -> Arc<Session> {
             let cfg = Config::new(std::env::temp_dir().join("nunca-usado.json"));
             Session::new(
                 "X",
@@ -790,12 +958,163 @@ mod tests {
                 false,
                 cfg,
                 Arc::new(UiBridge {
-                    loop_: UiLoop::new(),
+                    loop_: loop_.clone(),
                 }),
                 Arc::new(Pty) as Arc<dyn Backend>,
-                UiLoop::new(),
+                loop_,
                 tls_probe(),
             )
         }
+    }
+
+    /// Varios perfis (nomes em caixa misturada) para testar lista/busca/tags.
+    fn config_many(dir: &std::path::Path) -> Config {
+        let mut cfg = Config::new(dir.join("config.json"));
+        cfg.data = json!({
+            "profiles": {
+                "Zeta": {"gateways": ["203.0.113.1"], "user": "zeta", "persistent": false},
+                "alfa": {"gateways": ["203.0.113.2"], "user": "a1", "persistent": true},
+                "Beta": {"gateways": ["203.0.113.3:1194"], "user": "b2", "persistent": false, "engine": "openfortivpn"}
+            },
+            "last": "alfa"
+        });
+        cfg.save().unwrap();
+        cfg.load();
+        cfg
+    }
+
+    #[test]
+    fn visible_profiles_sorted_by_lower_and_filtered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = AppState::with_config(config_many(tmp.path()));
+        // mesma ordenacao do Python: sorted(..., key=str.lower)
+        assert_eq!(st.visible_profiles(), vec!["alfa", "Beta", "Zeta"]);
+        st.search = "z".into();
+        assert_eq!(st.visible_profiles(), vec!["Zeta"]);
+        st.search = "  BEta ".into(); // busca ignora caixa e espacos
+        assert_eq!(st.visible_profiles(), vec!["Beta"]);
+        st.search = "nao-existe".into();
+        assert!(st.visible_profiles().is_empty());
+    }
+
+    #[test]
+    fn profile_tags_match_the_python_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = AppState::with_config(config_many(tmp.path()));
+        assert_eq!(
+            st.profile_tags("alfa"),
+            "1 link · persistente · última usada"
+        );
+        // motor diferente do padrao (openconnect) entra no meio, como no Python
+        assert_eq!(st.profile_tags("Beta"), "1 link · openfortivpn");
+        assert_eq!(st.profile_tags("Zeta"), "1 link");
+    }
+
+    #[test]
+    fn select_profile_fills_the_access_card() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = AppState::with_config(config_many(tmp.path()));
+        st.apply(Message::ProfileSelected("Beta".into()));
+        assert_eq!(st.selected.as_deref(), Some("Beta"));
+        assert_eq!(st.user_field, "b2");
+        assert_eq!(st.pw_field, ""); // chaveiro desativado no teste
+        assert!(!st.persist);
+        assert_eq!(st.status, "Beta: 1 link");
+        st.apply(Message::ProfileSelected("alfa".into()));
+        assert_eq!(st.selected.as_deref(), Some("alfa"));
+        assert!(st.persist);
+        assert_eq!(st.status, "alfa: 1 link");
+        // desconhecido: a selecao cai
+        st.apply(Message::ProfileSelected("Outro".into()));
+        assert!(st.selected.is_none());
+    }
+
+    #[test]
+    fn connect_clicked_without_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = AppState::with_config(config_many(tmp.path()));
+        st.apply(Message::ConnectClicked);
+        assert_eq!(st.status, "Selecione um cliente.");
+        assert!(st.session.is_none());
+    }
+
+    #[test]
+    fn connect_clicked_requires_credentials() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = AppState::with_config(config_many(tmp.path()));
+        st.apply(Message::ProfileSelected("Zeta".into()));
+        st.apply(Message::ConnectClicked); // senha vazia
+        assert_eq!(st.status, "Informe usuário e senha.");
+        st.pw_field = "segredo".into();
+        st.user_field = "u s!".into(); // usuario invalido
+        st.apply(Message::ConnectClicked);
+        assert_eq!(st.status, "Usuário inválido.");
+        assert!(st.session.is_none());
+    }
+
+    /// Clique conecta o cliente selecionado com os campos do cartão
+    /// (e o `last` vai para a config, como no Python).
+    #[test]
+    fn connect_clicked_connects_the_selected_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = AppState::with_config(config_many(tmp.path()));
+        st.apply(Message::ProfileSelected("Zeta".into()));
+        st.user_field = "zeta@exemplo.com".into();
+        st.pw_field = "segredo".into();
+        st.remember = false;
+        st.apply(Message::ConnectClicked);
+        assert!(st.session.is_some());
+        assert_eq!(st.status, "Conectando…");
+        assert_eq!(st.last_profile().as_deref(), Some("Zeta"));
+    }
+
+    /// Token/certificado sem prompt pendente: nao faz nada e nao panica.
+    #[test]
+    fn token_and_cert_messages_without_prompt_are_noops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        st.apply(Message::TokenChanged("123456".into()));
+        assert_eq!(st.token_field, "123456");
+        st.apply(Message::TokenSend);
+        st.apply(Message::TokenCancel);
+        st.apply(Message::CertAnswer(true));
+        assert!(st.session.is_none());
+        assert!(st.token.is_none());
+        assert!(st.cert.is_none());
+    }
+
+    /// "Cancelar" na caixa de token encerra a conexao na hora (regra 4):
+    /// a caixa fecha e a sessao termina com "Cancelado."
+    #[test]
+    fn token_cancel_stops_the_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        let s = session_test::dummy_session(st.loop_.clone());
+        st.session = Some(s.clone());
+        st.token = Some(s);
+        st.apply(Message::TokenCancel);
+        assert!(st.token.is_none(), "a caixa fecha na hora");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while st.session.is_some() && std::time::Instant::now() < deadline {
+            st.pump_once(Message::Wake);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(st.session.is_none());
+        assert!(st.status.contains("Cancelado."), "status: {:#?}", st.status);
+    }
+
+    /// Com sessao ativa o mesmo botao desconecta (Python `_on_connect_clicked`).
+    #[test]
+    fn connect_clicked_disconnects_when_active() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = AppState::with_config(config_many(tmp.path()));
+        st.apply(Message::ProfileSelected("Zeta".into()));
+        st.user_field = "zeta".into();
+        st.pw_field = "segredo".into();
+        st.apply(Message::ConnectClicked);
+        assert!(st.session.is_some());
+        st.apply(Message::ConnectClicked);
+        assert!(st.session.is_some(), "a sessao some apenas no Finished");
+        assert_eq!(st.status, "Desconectando…");
     }
 }

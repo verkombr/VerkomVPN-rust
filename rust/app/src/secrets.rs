@@ -50,9 +50,7 @@ fn available() -> bool {
     *AVAIL.get_or_init(|| SecretService::connect(EncryptionType::Dh).is_ok())
 }
 
-/// Chaveiro disponivel para o app (tooltip do "Salvar senha").
-// `#[allow(dead_code)]`: usado pela tela, proximo commit.
-#[allow(dead_code)]
+/// Chaveiro disponivel para o app (checkbox "Salvar senha" da tela).
 pub fn keyring_available() -> bool {
     available()
 }

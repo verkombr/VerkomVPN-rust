@@ -172,6 +172,11 @@ impl Session {
         self.inner.lock().unwrap().connected
     }
 
+    /// Nome do cliente (perfil) da sessao — a tela marca a linha ativa.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub fn idx(&self) -> i32 {
         self.inner.lock().unwrap().idx
     }
