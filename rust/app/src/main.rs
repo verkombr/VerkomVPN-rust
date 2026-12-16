@@ -18,6 +18,7 @@ mod state;
 mod theme;
 mod tray;
 mod update;
+mod winclient;
 
 use iced::alignment::Vertical;
 use iced::widget::{

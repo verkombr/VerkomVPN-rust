@@ -22,6 +22,10 @@ nix.workspace = true
 # dependencia inutil em qualquer outro target)
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+# backend de pipe do app (port de windows/client.py): reusa o pipe client
+# e a checagem de dono SYSTEM da crate do servico
+verkomvpn-service = { path = "../service-windows" }
+windows.workspace = true
 
 [dev-dependencies]
 sha2.workspace = true

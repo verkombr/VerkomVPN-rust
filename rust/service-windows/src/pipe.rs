@@ -154,6 +154,14 @@ mod imp {
     unsafe impl Send for SendHandle {}
     unsafe impl Sync for SendHandle {}
 
+    impl SendHandle {
+        /// Move: expoe o `HANDLE` para uso ja' dentro da thread (o
+        /// HANDLE bruto nao e' `Send`; o wrapper sim).
+        pub fn into_raw(self) -> HANDLE {
+            self.0
+        }
+    }
+
     /// Pipe com I/O sobreposto (Python `OverlappedPipe`): leitura e
     /// escrita em paralelo na mesma thread.
     pub struct OverlappedPipe {
@@ -258,13 +266,11 @@ mod imp {
                 }
             }
         }
-    }
 
-    impl Drop for OverlappedPipe {
-        fn drop(&mut self) {
-            // Python `close()`: idempotente, `CancelIoEx` + `CloseHandle`
-            // ignorando erros. Fecha apenas quando for a ultima referencia
-            // (clone); os eventos sao nossos e tambem fecham aqui.
+        /// Fecha (idempotente, Python `close()`): destrava I/O pendente e
+        /// fecha o handle quando esta e' a ultima referencia (clone); os
+        /// eventos sao nossos e tambem fecham aqui.
+        pub fn close(&self) {
             if Arc::strong_count(&self.inner) == 1
                 && !self.inner.closed.swap(true, Ordering::SeqCst)
             {
@@ -275,6 +281,12 @@ mod imp {
                     let _ = CloseHandle(self.inner.wev);
                 }
             }
+        }
+    }
+
+    impl Drop for OverlappedPipe {
+        fn drop(&mut self) {
+            self.close();
         }
     }
 
