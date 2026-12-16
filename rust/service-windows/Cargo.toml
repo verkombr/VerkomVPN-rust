@@ -15,5 +15,9 @@ path = "src/main.rs"
 # data/hora local das linhas de log (Python time.strftime)
 chrono.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# API Win32 do named pipe (Python win32pipe/win32file/win32security)
+windows.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true

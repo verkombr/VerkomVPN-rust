@@ -16,10 +16,12 @@
 //!     VerkomVPN-Service.exe               (sem args) roda como servico
 
 mod args;
-// no Windows, o corpo do servico usa o log (parte 2); ate la, so' os
-// testes o usam no Linux
+// no Windows, o corpo do servico usa o log e o pipe; no Linux, so' a
+// logica pura do pipe (SDDL, codigos EOF) e testada
 #[cfg_attr(not(windows), allow(dead_code))]
 mod log;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod pipe;
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();

@@ -54,3 +54,16 @@ chrono = "0.4"
 # do Python. So' e' usado sob cfg(windows); a versao 0.59 e a mesma que a
 # iced ja' traz, entao' nao adiciona dependencia nova ao grafo.
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# windows (MIT OR Apache-2.0; usando MIT): named pipe do servico (RUST-PORT
+# 3.3) — CreateNamedPipeW/CreateFileW com overlapped I/O, SDDL e
+# GetSecurityInfo para a checagem de dono SYSTEM. Versao 0.58, a mesma que a
+# iced (winit) ja' traz no grafo; so' compila sob cfg(windows).
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
