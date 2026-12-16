@@ -17,6 +17,10 @@ mod single_instance;
 mod state;
 mod theme;
 mod tray;
+// o consumo (menu, barra, bandeja) chega no commit da integracao;
+// ate la' o modulo vive isolado, como o Python (updates.py a parte)
+#[allow(dead_code)]
+mod update;
 
 use iced::alignment::Vertical;
 use iced::widget::{

@@ -34,6 +34,15 @@ secret-service = { version = "6", features = ["crypto-rust"] }
 # FortiClient" — a iced 0.14 nao tem dialogo de arquivo (o `open_file`
 # da 0.13 saiu). No Linux usa xdg-desktop-portal/wayland (default).
 rfd = "0.18"
-# ureq (regra 9) volta no commit das atualizacoes — so' entra quando
-# alguem o usa (lint cargo::unused_workspace_dependencies).
+# ureq (MIT OR Apache-2.0; usando MIT): API do GitHub para o fluxo de
+# atualizacao (regra 9). `rustls-no-provider`: o provider e o `ring` do
+# rustls do workspace (o feature default arrastaria o aws-lc-rs, com
+# build em C); as raizes de confianca sao as do sistema
+# (rustls-native-certs), como o .deb espera.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider"] }
+# rustls-native-certs (Apache-2.0 OR ISC OR MIT; usando Apache-2.0):
+# carrega o bundle de CAs da distro (/etc/ssl/certs) sem depender de C.
+rustls-native-certs = "0.8"
+# o `execv` do "Reiniciar agora" (regra 9) e o `nix::unistd`, ja' sem
+# feature proprio no nix 0.32 (unistd e' base)
 nix = { version = "0.32", features = ["process", "term", "signal", "fs", "ioctl", "user"] }
