@@ -18,6 +18,8 @@ chrono.workspace = true
 [target.'cfg(windows)'.dependencies]
 # nucleo do servico (trait Runner do PipeRunner)
 verkomvpn-core.workspace = true
+# mensagens JSON-lines do protocolo (encode/LineReader devolvem `Value`)
+serde_json.workspace = true
 # API Win32 do named pipe, pipes do OpenConnect e SCM
 # (Python win32pipe/win32file/win32security)
 windows.workspace = true

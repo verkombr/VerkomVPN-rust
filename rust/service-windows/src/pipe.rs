@@ -152,6 +152,17 @@ mod imp {
         wlock: Mutex<()>,
     }
 
+    impl Clone for OverlappedPipe {
+        fn clone(&self) -> Self {
+            // mesma instância do pipe (Arc); a escrita volta a ser
+            // serializada pelo wlock novo deste objeto
+            Self {
+                inner: Arc::clone(&self.inner),
+                wlock: Mutex::new(()),
+            }
+        }
+    }
+
     impl OverlappedPipe {
         fn from_handle(h: HANDLE) -> io::Result<Self> {
             let rev = unsafe { CreateEventW(None, TRUE, FALSE, None) }.map_err(|e| io_err(&e))?;

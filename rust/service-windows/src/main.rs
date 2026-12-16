@@ -24,6 +24,10 @@ mod log;
 mod pipe;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod runner;
+// o corpo do servico (3c) so' existe no Windows
+#[cfg(windows)]
+#[allow(dead_code)] // 3c-2 liga o main aqui
+mod server;
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();

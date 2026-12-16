@@ -3778,6 +3778,7 @@ name = "verkomvpn-service"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "serde_json",
  "tempfile",
  "verkomvpn-core",
  "windows 0.58.0",
