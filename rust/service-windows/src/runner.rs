@@ -72,7 +72,7 @@ mod imp {
 
     /// Python `encode_pipe_input`: `mbcs` estrito (a pagina ANSI do
     /// sistema); se a pagina nao representa o texto, UTF-8.
-    pub fn encode_pipe_input(text: &str) -> Vec<u8> {
+    fn encode_pipe_input(text: &str) -> Vec<u8> {
         let data = expand_newlines(text);
         let wide: Vec<u16> = data.encode_utf16().collect();
         let cp = unsafe { GetACP() };
@@ -129,7 +129,7 @@ mod imp {
     /// `taskkill /PID <pid> /T /F` sem janela e com saida capturada
     /// (Python `kill_tree`: `subprocess.run(..., capture_output=True,
     /// creationflags=CREATE_NO_WINDOW)`).
-    pub fn kill_tree(pid: u32) {
+    fn kill_tree(pid: u32) {
         let argv = vec![
             "taskkill".to_string(),
             "/PID".to_string(),
@@ -324,11 +324,9 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::PipeRunner;
-// o backend do app (parte 3d) usara' esses do lado Windows; ate' la' o
-// bin so' emprega o PipeRunner
-#[cfg(windows)]
-#[allow(unused_imports)]
-pub use imp::{encode_pipe_input, kill_tree};
+// `encode_pipe_input` e `kill_tree` ficam privados (usados so' dentro do
+// servico): o app da' senha como texto puro no JSON e quem encerra o
+// OpenConnect e' o servico — ver RUST-PORT 3.3 e a parte 3d do backend
 
 #[cfg(test)]
 mod tests {

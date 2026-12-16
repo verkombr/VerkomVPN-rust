@@ -102,6 +102,9 @@ e a crate `windows` (API Win32):
     caminho de programa nem argumentos vindos do app.
 - Saída/entrada do OpenConnect por pipes (o `PipeRunner`). A senha é escrita com
   final `"\r\r\n"` e codificada na página de código ANSI do Windows (`mbcs`).
+  ConPTY não portado de propósito (instável no serviço Python; era só
+  informativo no selftest) — nem a chave `HKLM\SOFTWARE\VerkomVPN\Runner`,
+  nem o `ConPtyRunner`. Somente `PipeRunner`.
 - Log em `C:\ProgramData\VerkomVPN\service.log`, sem senha nem token.
 
 ### 3.4 `helper-linux`
