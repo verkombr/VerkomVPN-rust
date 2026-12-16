@@ -26,7 +26,9 @@ mod pipe;
 mod runner;
 // o corpo do servico (3c) so' existe no Windows
 #[cfg(windows)]
-#[allow(dead_code)] // 3c-2 liga o main aqui
+mod scm;
+#[cfg(windows)]
+#[allow(dead_code)] // 3c-2b liga o main aqui
 mod server;
 
 fn main() {
@@ -40,7 +42,31 @@ fn main() {
     };
     #[cfg(windows)]
     match cmd {
-        // (parte 2 deste crate: pipe, runner, selftest, registro do servico)
+        args::Command::Install => match scm::install() {
+            Ok(()) => {
+                // Python: print("Serviço VerkomVPN instalado e iniciado.")
+                println!("Serviço VerkomVPN instalado e iniciado.");
+            }
+            Err(e) => {
+                eprintln!("VerkomVPN-Service: erro ao instalar: {e}");
+                std::process::exit(1);
+            }
+        },
+        args::Command::Stop => match scm::stop(false) {
+            Ok(()) => {}
+            Err(e) => {
+                eprintln!("VerkomVPN-Service: erro ao parar: {e}");
+                std::process::exit(1);
+            }
+        },
+        args::Command::Uninstall => match scm::stop(true) {
+            Ok(()) => {}
+            Err(e) => {
+                eprintln!("VerkomVPN-Service: erro ao desinstalar: {e}");
+                std::process::exit(1);
+            }
+        },
+        // 3c-2b: selftest e o proprio servico
         _ => {
             eprintln!("VerkomVPN-Service: corpo do servico ainda nao portado");
             std::process::exit(3);
