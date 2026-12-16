@@ -1,0 +1,216 @@
+//! Nucleo do servico privilegiado, independente de plataforma.
+//!
+//! O servico do Windows liga isto a um named pipe e a um console virtual
+//! (ConPTY). Aqui fica so a logica, testavel em qualquer sistema:
+//! validar pedidos, iniciar um unico tunel, repassar entrada/saida e encerrar.
+//!
+//! `runner_factory(argv, on_output, on_exit)` deve devolver um objeto com:
+//!     write(text)   - escreve no console do cliente VPN
+//!     interrupt()   - Ctrl+C (logout limpo)
+//!     kill()        - encerra o processo e os filhos
+
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+
+use crate::protocol::{openconnect_argv, validate_connect, validate_input, ProtocolError};
+use crate::VERSION;
+
+/// s entre Ctrl+C e encerramento forcado.
+pub const LOGOUT_TIMEOUT: u64 = 6;
+
+/// Um processo do cliente VPN (no teste, uma fake).
+pub trait Runner: Send + Sync {
+    fn write(&self, text: &str);
+    fn interrupt(&self);
+    fn kill(&self);
+}
+
+type TimerId = u64;
+
+/// Cronometro injetavel (o teste usa um relogio virtual).
+pub trait Timer: Send {
+    fn start(&self);
+    fn cancel(&self);
+    fn fire(&self);
+}
+
+/// Fabrica de timers: `new(sec, fn)`.
+pub trait TimerFactory: Send + Sync {
+    fn make(&self, sec: u64, f: Box<dyn Fn() + Send>) -> Box<dyn Timer>;
+}
+
+type SendFn = Arc<dyn Fn(&Value) + Send + Sync>;
+type LogFn = Arc<dyn Fn(&str) + Send + Sync>;
+
+pub struct ServiceCore<R, T> {
+    runner_factory: R,
+    send: SendFn,
+    openconnect_exe: String,
+    timer_factory: T,
+    log: LogFn,
+    state: Arc<Mutex<CoreState>>,
+}
+
+struct CoreState {
+    runner: Option<Arc<dyn Runner>>,
+    kill_timer: Option<(TimerId, Box<dyn Timer>)>,
+    next_timer: TimerId,
+}
+
+/// Callbacks repassados ao fabrica de processos (saida e encerramento).
+pub struct RfArgs {
+    pub on_output: Box<dyn Fn(&str) + Send + Sync>,
+    pub on_exit: Box<dyn Fn(i64) + Send + Sync>,
+}
+
+/// Encerra a vista interna de uma conexao (chamado do callback do processo,
+/// de qualquer thread).
+fn exit_core(send: &SendFn, state: &Arc<Mutex<CoreState>>, code: i64) {
+    let mut st = state.lock().unwrap();
+    st.runner = None;
+    st.kill_timer = None;
+    drop(st);
+    (send)(&json!({"ev": "exit", "code": code}));
+}
+
+impl<R, T, Run> ServiceCore<R, T>
+where
+    R: Fn(&[String], RfArgs) -> Result<Run, std::io::Error> + Send + Sync,
+    Run: Runner + 'static,
+    T: TimerFactory,
+{
+    pub fn new(
+        runner_factory: R,
+        send: impl Fn(&Value) + Send + Sync + 'static,
+        openconnect_exe: &str,
+        timer_factory: T,
+    ) -> Self {
+        Self {
+            runner_factory,
+            send: Arc::new(send),
+            openconnect_exe: openconnect_exe.to_string(),
+            timer_factory,
+            log: Arc::new(|_| {}),
+            state: Arc::new(Mutex::new(CoreState {
+                runner: None,
+                kill_timer: None,
+                next_timer: 1,
+            })),
+        }
+    }
+
+    pub fn with_log(mut self, log: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        self.log = Arc::new(log);
+        self
+    }
+
+    /// Processa uma mensagem do app.
+    pub fn handle(&self, msg: &Value) {
+        let op = msg.get("op").and_then(Value::as_str);
+        let err = match op {
+            Some("connect") => self.connect(msg).err(),
+            Some("input") => {
+                let text = match validate_input(msg) {
+                    Ok(t) => t,
+                    Err(e) => return self.error(&e),
+                };
+                let st = self.state.lock().unwrap();
+                match &st.runner {
+                    None => Some(ProtocolError("nenhuma conexão em andamento".into())),
+                    Some(runner) => {
+                        runner.write(&text);
+                        None
+                    }
+                }
+            }
+            Some("stop") => {
+                self.stop(msg.get("force").and_then(Value::as_bool).unwrap_or(false));
+                None
+            }
+            Some("ping") => {
+                let running = self.state.lock().unwrap().runner.is_some();
+                (self.send)(&json!({"ev": "pong", "version": VERSION, "running": running}));
+                None
+            }
+            _ => Some(ProtocolError("operação desconhecida".into())),
+        };
+        if let Some(e) = err {
+            self.error(&e);
+        }
+    }
+
+    fn connect(&self, msg: &Value) -> Result<(), ProtocolError> {
+        let (host, port, user, cert) = validate_connect(msg)?;
+        {
+            let st = self.state.lock().unwrap();
+            if st.runner.is_some() {
+                return Err(ProtocolError("já existe uma conexão em andamento".into()));
+            }
+        }
+        let argv = openconnect_argv(&self.openconnect_exe, &host, port, &user, &cert);
+        (self.log)(&format!("conectando a {host}:{port} como {user}"));
+        let send = Arc::clone(&self.send);
+        let state = Arc::clone(&self.state);
+        let send_out = Arc::clone(&send);
+        let on_output: Box<dyn Fn(&str) + Send + Sync> =
+            Box::new(move |text| (send_out)(&json!({"ev": "output", "text": text})));
+        let on_exit: Box<dyn Fn(i64) + Send + Sync> =
+            Box::new(move |code| exit_core(&send, &state, code));
+        let runner: Run = (self.runner_factory)(&argv, RfArgs { on_output, on_exit })
+            .map_err(|e| ProtocolError(format!("falha ao iniciar o OpenConnect: {e}")))?;
+        self.state.lock().unwrap().runner = Some(Arc::new(runner));
+        Ok(())
+    }
+
+    /// Encerra: forcado mata agora; senao Ctrl+C e, se demorar, forca.
+    pub fn stop(&self, force: bool) {
+        let mut st = self.state.lock().unwrap();
+        let Some(runner) = st.runner.clone() else {
+            return;
+        };
+        if force {
+            st.kill_timer = None;
+            drop(st);
+            runner.kill();
+            return;
+        }
+        runner.interrupt();
+        drop(st);
+        if self.state.lock().unwrap().kill_timer.is_none() {
+            let (id, timer) = self.new_kill_timer(runner);
+            self.state.lock().unwrap().kill_timer = Some((id, timer));
+        }
+    }
+
+    fn new_kill_timer(&self, runner: Arc<dyn Runner>) -> (TimerId, Box<dyn Timer>) {
+        let id = {
+            let mut st = self.state.lock().unwrap();
+            st.next_timer += 1;
+            st.next_timer
+        };
+        let state = Arc::clone(&self.state);
+        let timer = self.timer_factory.make(
+            LOGOUT_TIMEOUT,
+            Box::new(move || {
+                let mut st = state.lock().unwrap();
+                if let Some((tid, _)) = st.kill_timer.take() {
+                    if tid == id {
+                        runner.kill();
+                    }
+                }
+            }),
+        );
+        timer.start();
+        (id, timer)
+    }
+
+    /// O app fechou (ou caiu): nenhum tunel fica sem dono.
+    pub fn client_gone(&self) {
+        self.stop(false);
+    }
+
+    fn error(&self, e: &ProtocolError) {
+        (self.send)(&json!({"ev": "error", "msg": e.to_string()}));
+    }
+}
