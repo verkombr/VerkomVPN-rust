@@ -26,6 +26,8 @@ windows-sys.workspace = true
 # e a checagem de dono SYSTEM da crate do servico
 verkomvpn-service = { path = "../service-windows" }
 windows.workspace = true
+# senhas: base64 do arquivo DPAPI (port de windows/secrets.py)
+base64.workspace = true
 
 [dev-dependencies]
 sha2.workspace = true

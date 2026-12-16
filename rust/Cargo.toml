@@ -63,6 +63,9 @@ windows = { version = "0.58", features = [
     "Win32_Globalization",
     "Win32_Security",
     "Win32_Security_Authorization",
+    # senhas: Gerenciador de Credenciais e DPAPI (port de windows/secrets.py)
+    "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Pipes",

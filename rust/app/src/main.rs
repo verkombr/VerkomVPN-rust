@@ -19,6 +19,7 @@ mod theme;
 mod tray;
 mod update;
 mod winclient;
+mod winsecrets;
 
 use iced::alignment::Vertical;
 use iced::widget::{
