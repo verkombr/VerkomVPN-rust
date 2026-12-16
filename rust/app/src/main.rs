@@ -882,10 +882,16 @@ fn menu_column<'a>(state: &'a AppState) -> iced::widget::Column<'a, Message> {
         state.pref_bool("check_updates"),
         Message::MenuCheckUpdates(!state.pref_bool("check_updates")),
     ));
-    // secao 2 — ferramentas (Python `tools`); "Importar backup do
-    // FortiClient…" e "Verificar atualizações agora" chegam no commit
-    // seguinte (precisam de seletor de arquivo e rede)
+    // secao 2 — ferramentas (Python `tools`). "Verificar atualizações
+    // agora" chega no commit das atualizações (regra 9 + discordancia do
+    // Python com a spec: o `_start_update` usa `pkexec`, a spec proibe).
     col = col.push(sep(dark));
+    col = col.push(menu_row(
+        dark,
+        "Importar backup do FortiClient…",
+        false,
+        Message::ImportBackup,
+    ));
     col = col.push(menu_row(
         dark,
         "Copiar diagnóstico",

@@ -165,6 +165,12 @@ pub enum Message {
     MenuAbout,
     /// "Sobre": "Fechar".
     AboutClosed,
+    /// Menu ☰: "Importar backup do FortiClient…" (abre o seletor de
+    /// arquivo; Python `_on_open_backup`).
+    ImportBackup,
+    /// Seletor de arquivo respondeu: caminho do `.conf` (ou `None` =
+    /// cancelado; Python `_on_backup_chosen`).
+    BackupChosen(Option<std::path::PathBuf>),
 }
 
 impl fmt::Debug for Message {
@@ -234,6 +240,8 @@ impl fmt::Debug for Message {
             Message::MenuDiagnostics => f.write_str("MenuDiagnostics"),
             Message::MenuAbout => f.write_str("MenuAbout"),
             Message::AboutClosed => f.write_str("AboutClosed"),
+            Message::ImportBackup => f.write_str("ImportBackup"),
+            Message::BackupChosen(_) => f.write_str("BackupChosen"),
         }
     }
 }
@@ -656,6 +664,21 @@ impl AppState {
                 self.about_open = true;
             }
             Message::AboutClosed => self.about_open = false,
+            Message::ImportBackup => {
+                self.menu_open = false;
+                // A iced 0.14 nao tem dialogo de arquivo: o seletor nativo
+                // (rfd) roda em uma thread para nao travar a UI (Python:
+                // `Gtk.FileDialog`). O resultado volta por `BackupChosen`.
+                let loop_ = self.loop_.clone();
+                std::thread::spawn(move || {
+                    let file = rfd::FileDialog::new()
+                        .set_title("Importar backup do FortiClient (.conf)")
+                        .add_filter("Backup do FortiClient", &["conf"])
+                        .pick_file();
+                    loop_.post_message(Message::BackupChosen(file));
+                });
+            }
+            Message::BackupChosen(path) => self.import_backup(path),
         }
     }
 
@@ -730,6 +753,41 @@ impl AppState {
             &settings,
             os_name().as_deref(),
         )
+    }
+
+    /// "Importar backup do FortiClient" (Python `_on_backup_chosen`):
+    /// cancelado (None) sai sem nada; erro de leitura vai para o status;
+    /// as conexoes novas entram, as que ja existiam nao sao alteradas.
+    /// A lista se repinta sozinha: ela e derivada da config.
+    fn import_backup(&mut self, path: Option<std::path::PathBuf>) {
+        let Some(path) = path else {
+            return; // Python: `GLib.Error` (cancelar) -> return
+        };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                self.status = format!("Erro lendo o backup: {e}");
+                return;
+            }
+        };
+        let imported = verkomvpn_core::forticlient::parse_forticlient_backup(&text);
+        let map = match self
+            .config
+            .data
+            .get_mut("profiles")
+            .and_then(Value::as_object_mut)
+        {
+            Some(m) => m,
+            None => return,
+        };
+        let new = verkomvpn_core::forticlient::merge_profiles(map, &imported);
+        let _ = self.config.save(); // Python: sem tratamento de erro
+        self.status = format!(
+            "{} conexões novas importadas ({} já existiam e não foram \
+             alteradas).",
+            new.len(),
+            imported.len() - new.len(),
+        );
     }
 
     /// Nomes visiveis na lista: ordenados por minúsculas + filtro da busca
@@ -2164,6 +2222,87 @@ mod tests {
         assert!(st.about_open);
         st.apply(Message::AboutClosed);
         assert!(!st.about_open);
+    }
+
+    const BACKUP_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<forticlient_configuration>
+  <sslvpn>
+    <connections>
+      <connection>
+        <name>Novo Cliente</name>
+        <server>vpn2.exemplo.gov.br:4443; vpn3.exemplo.gov.br</server>
+        <username>nova.silva</username>
+      </connection>
+      <connection>
+        <name>Cliente Exemplo</name>
+        <server>outro.exemplo.gov.br</server>
+        <username>intruso</username>
+      </connection>
+    </connections>
+  </sslvpn>
+</forticlient_configuration>
+"#;
+
+    /// "Importar backup" (Python `_on_backup_chosen`): novas conexoes
+    /// entram (multi-link no server separado por `;`), as que ja
+    /// existiam nao sao alteradas, e tudo vai para o arquivo.
+    #[test]
+    fn backup_chosen_merges_new_profiles_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        let backup = tmp.path().join("fc.conf");
+        std::fs::write(&backup, BACKUP_XML).unwrap();
+        st.apply(Message::BackupChosen(Some(backup)));
+
+        let novo = &st.config.data["profiles"]["Novo Cliente"];
+        assert_eq!(
+            novo["gateways"],
+            json!(["vpn2.exemplo.gov.br:4443", "vpn3.exemplo.gov.br"])
+        );
+        assert_eq!(novo["user"], json!("nova.silva"));
+        // "Cliente Exemplo" ja existia: continua intacto (nem o usuario)
+        assert_eq!(
+            st.config.data["profiles"]["Cliente Exemplo"]["user"],
+            json!("")
+        );
+        assert_eq!(
+            st.config.data["profiles"]["Cliente Exemplo"]["gateways"],
+            json!(["127.0.0.1:1"])
+        );
+        assert_eq!(
+            st.status,
+            "1 conexões novas importadas (1 já existiam e não foram \
+             alteradas)."
+        );
+        let disk = std::fs::read_to_string(st.config.path).unwrap();
+        assert!(disk.contains("Novo Cliente"));
+    }
+
+    /// Cancelar no seletor (None): nao toca em nada (Python `GLib.Error`).
+    #[test]
+    fn backup_chosen_cancel_keeps_everything() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        let (before, status) = (st.config.data.clone(), st.status.clone());
+        st.apply(Message::BackupChosen(None));
+        assert_eq!(st.config.data, before);
+        assert_eq!(st.status, status);
+    }
+
+    /// Arquivo inexistente/ilegivel: erro vai para o status
+    /// (Python: `Erro lendo o backup: {e}`).
+    #[test]
+    fn backup_chosen_unreadable_file_sets_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        let missing = tmp.path().join("nao-existe.conf");
+        st.apply(Message::BackupChosen(Some(missing)));
+        assert!(
+            st.status.starts_with("Erro lendo o backup: "),
+            "status: {0:?}",
+            st.status
+        );
+        assert!(!st.config.data["profiles"].get("Novo Cliente").is_some());
     }
 
     /// `/etc/os-release` presente: nome do sistema com o kernel
