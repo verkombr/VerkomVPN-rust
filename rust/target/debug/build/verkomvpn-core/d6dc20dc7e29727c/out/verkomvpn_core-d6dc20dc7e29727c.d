@@ -16,4 +16,5 @@ core/src/session.rs:
 core/src/theme.rs:
 core/src/updates.rs:
 
+# env-dep:CARGO_MANIFEST_DIR=/opt/chat/verkomvpn-rust/rust/core
 # env-dep:CARGO_PKG_VERSION=0.1.0

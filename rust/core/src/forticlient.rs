@@ -100,3 +100,50 @@ pub fn merge_profiles(
     }
     new
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<forticlient_configuration>
+  <vpn><sslvpn><connections>
+    <connection>
+      <name>Cliente A</name>
+      <server>vpn1.a.com:10443;vpn2.a.com:10443</server>
+      <username>joao</username>
+    </connection>
+    <connection>
+      <name>Cliente B</name>
+      <server>200.1.2.3</server>
+    </connection>
+    <connection><name>Sem servidor</name></connection>
+  </connections></sslvpn></vpn>
+</forticlient_configuration>
+"#;
+
+    #[test]
+    fn parse_and_merge() {
+        let imported = parse_forticlient_backup(XML);
+        assert_eq!(
+            imported["Cliente A"],
+            json!({
+                "gateways": ["vpn1.a.com:10443", "vpn2.a.com:10443"],
+                "user": "joao"
+            })
+        );
+        assert_eq!(imported["Cliente B"]["user"], "");
+        assert!(!imported.contains_key("Sem servidor"));
+
+        let mut existing = json!({
+            "Cliente A": {"gateways": ["editado:443"], "user": "maria"}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let new = merge_profiles(&mut existing, &imported);
+        assert_eq!(new, vec!["Cliente B".to_string()]);
+        assert_eq!(existing["Cliente A"]["user"], "maria");
+    }
+}

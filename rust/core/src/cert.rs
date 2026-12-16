@@ -89,7 +89,8 @@ pub fn cert_spki_pin(der: &[u8]) -> Result<String, DerError> {
     for _ in 0..5 {
         pos = der_tlv(der, pos)?.2;
     }
-    let (tag, pos, spki_end) = der_tlv(der, pos)?; // subjectPublicKeyInfo
+    // `pos` ainda aponta para a TAG do SPKI (o hash cobre o DER completo).
+    let (tag, _value, spki_end) = der_tlv(der, pos)?; // subjectPublicKeyInfo
     if tag != 0x30 || spki_end > tbs_end {
         return Err(DerError::new("certificado invalido"));
     }
@@ -246,4 +247,55 @@ pub fn get_server_cert(host: &str, port: u32, timeout: u64) -> Result<Vec<u8>, s
     }
     let cert = captured.lock().unwrap().clone();
     cert.ok_or_else(|| io::Error::other("servidor nao enviou certificado"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    const RSA: (&str, &str) = (
+        "pin-sha256:KsTuHecy4TirHk26zhM3BKpllxUdFmTJzVactXhhwXE=",
+        "2d00b989a21de1fa5bf8eff7a928656502f609220b10e00037888a15ba0a2bc7",
+    );
+    const EC: (&str, &str) = (
+        "pin-sha256:bT4ZaaOMb+tCxKQi11NqcMPJ6pNmJhH1e9rhQqOaDXI=",
+        "b2a1d5c836f81f9d7204e8f9ea5ddd3c15f2ed08ee5956964e52ca7a4d1f02b9",
+    );
+
+    fn data(name: &str) -> Vec<u8> {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/data/{name}"));
+        fs::read(p).unwrap()
+    }
+
+    #[test]
+    fn spki_pin_and_sha256_match_openssl() {
+        for (file, (pin, sha)) in [("cert-rsa.der", RSA), ("cert-ec.der", EC)] {
+            let der = data(file);
+            assert_eq!(cert_spki_pin(&der).unwrap(), pin, "{file}");
+            assert_eq!(cert_sha256(&der), sha, "{file}");
+        }
+    }
+
+    #[test]
+    fn garbage_rejected() {
+        for bad in [
+            b"" as &[u8],
+            b"\x30\x02\x30" as &[u8],
+            b"\x04\x03abc" as &[u8],
+        ] {
+            assert!(cert_spki_pin(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn check_pin_states() {
+        let mut certs = serde_json::Map::new();
+        certs.insert("a:443".into(), serde_json::Value::String("x".repeat(64)));
+        let y64 = "y".repeat(64);
+        let x64 = "x".repeat(64);
+        assert_eq!(check_pin(&certs, "b:443", &y64), PinState::New);
+        assert_eq!(check_pin(&certs, "a:443", &x64), PinState::Ok);
+        assert_eq!(check_pin(&certs, "a:443", &y64), PinState::Changed);
+    }
 }

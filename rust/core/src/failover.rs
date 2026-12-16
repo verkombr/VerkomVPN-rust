@@ -53,3 +53,68 @@ pub fn decide_after_exit(
     }
     Stop(StopReason::Failed)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{OFFLINE_RETRY, RECONNECT_DELAY};
+
+    fn d(
+        was_up: bool,
+        persistent: bool,
+        ever: bool,
+        auth: bool,
+        otp: bool,
+        more: bool,
+    ) -> Decision {
+        decide_after_exit(was_up, persistent, ever, auth, otp, more)
+    }
+
+    #[test]
+    fn next_link_before_auth() {
+        assert_eq!(
+            d(false, false, false, false, false, true),
+            Decision::NextLink
+        );
+    }
+
+    #[test]
+    fn never_skip_link_after_token() {
+        assert_eq!(
+            d(false, false, false, false, true, true),
+            Decision::Stop(StopReason::AfterOtp)
+        );
+    }
+
+    #[test]
+    fn wrong_password_stops() {
+        assert_eq!(
+            d(false, false, false, true, false, true),
+            Decision::Stop(StopReason::Auth)
+        );
+    }
+
+    #[test]
+    fn persistent_reconnect() {
+        assert_eq!(
+            d(true, true, false, false, false, false),
+            Decision::Reconnect(RECONNECT_DELAY)
+        );
+        assert_eq!(
+            d(true, false, false, false, false, false),
+            Decision::Stop(StopReason::Dropped)
+        );
+    }
+
+    #[test]
+    fn persistent_retry_when_all_links_fail() {
+        assert_eq!(
+            d(false, true, true, false, false, false),
+            Decision::Retry(OFFLINE_RETRY)
+        );
+        assert_eq!(
+            d(false, true, false, false, false, false),
+            Decision::Stop(StopReason::Failed)
+        );
+    }
+}

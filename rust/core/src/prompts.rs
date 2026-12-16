@@ -106,4 +106,44 @@ mod tests {
         assert_eq!(strip_ansi("\x1b[31merr\x1b[0m"), "err");
         assert_eq!(strip_ansi("t\x1b[0m"), "t");
     }
+
+    #[test]
+    fn classify_prompt_cases() {
+        assert_eq!(
+            classify_prompt("VPN account password: "),
+            Some(Prompt::Password)
+        );
+        assert_eq!(
+            classify_prompt("Two-factor authentication token: "),
+            Some(Prompt::Otp)
+        );
+        assert_eq!(classify_prompt("INFO:   Connected to gateway."), None);
+        assert_eq!(classify_prompt("Password: "), Some(Prompt::Password));
+        assert_eq!(classify_prompt("Code: "), Some(Prompt::Otp));
+        assert_eq!(
+            classify_prompt("Enter 'yes' to accept, 'no' to abort; anything else to view: "),
+            Some(Prompt::Cert)
+        );
+    }
+
+    #[test]
+    fn connected_lines() {
+        assert!(is_connected_line("INFO:   Tunnel is up and running."));
+        assert!(is_connected_line(
+            "Configured as 10.212.134.200, with SSL disconnected and DTLS established"
+        ));
+        assert!(!is_connected_line("Got Legacy IP address 10.212.134.200"));
+    }
+
+    #[test]
+    fn auth_failure_lines() {
+        assert!(is_auth_failure(
+            "ERROR:  Could not authenticate to gateway."
+        ));
+        assert!(is_auth_failure(
+            "Error executing command as another user: Not authorized"
+        ));
+        assert!(is_auth_failure("Login failed."));
+        assert!(!is_auth_failure("INFO:   Tunnel is up and running."));
+    }
 }
