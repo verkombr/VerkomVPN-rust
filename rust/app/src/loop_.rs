@@ -57,6 +57,12 @@ impl Loop {
         self.inbox.lock().unwrap().push_back(m);
     }
 
+    /// Timer em segundos (de qualquer thread): o mesmo `call_later` do
+    /// trait do core, sem exigir o trait em escopo no lado do app.
+    pub fn call_later(&self, sec: u64, f: Box<dyn FnOnce() + Send>) -> u64 {
+        CoreLoop::call_later(self, sec, f)
+    }
+
     /// Tira todas as mensagens da caixa de entrada (thread principal).
     pub fn next_messages(&self) -> VecDeque<crate::state::Message> {
         self.inbox.lock().unwrap().split_off(0)

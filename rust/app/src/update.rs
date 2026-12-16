@@ -143,6 +143,7 @@ pub fn download_and_install(
     info: &UpdateInfo,
     asset: &str,
     dest_dir: &Path,
+    on_verified: &dyn Fn(),
     install: &dyn Fn(&Path) -> UpdateOutcome,
 ) -> UpdateOutcome {
     for url in [
@@ -162,6 +163,9 @@ pub fn download_and_install(
     match download_verified(f, info, asset, dest_dir, 120, None) {
         // Python: `os.chmod(path, 0o644)` antes do `pkexec apt-get`
         Ok(path) => {
+            // "Instalando (o sistema vai pedir a sua senha)…": o Python
+            // so' mostra depois que o download (e o SHA) terminaram
+            on_verified();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -171,6 +175,14 @@ pub fn download_and_install(
         }
         Err(e) => UpdateOutcome::Failed(e.0),
     }
+}
+
+/// Abre a pagina de Releases no navegador (Python `Gtk.UriLauncher`);
+/// so' quando o app roda sem o helper (codigo-fonte): a janela mostra
+/// onde baixar, mas a instalacao nao acontece. Erros sao ignorados
+/// (sem display, sem `xdg-open` etc.) — o Python tambem ignora.
+pub fn open_page(url: &str) {
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
 /// `pkexec apt-get install -y <caminho absoluto do .deb>` — argumentos
@@ -314,6 +326,7 @@ mod tests {
             &info_with(&format!("{BASE}{}", core_updates::ASSET_DEB)),
             core_updates::ASSET_DEB,
             d.path(),
+            &|| {},
             &|p| {
                 called.store(true, Ordering::SeqCst);
                 *path.lock().unwrap() = p.to_path_buf();
@@ -352,6 +365,7 @@ mod tests {
             &info_with(&format!("{BASE}{}", core_updates::ASSET_DEB)),
             core_updates::ASSET_DEB,
             d.path(),
+            &|| {},
             &|p| {
                 called.store(true, Ordering::SeqCst);
                 *path.lock().unwrap() = p.to_path_buf();
@@ -383,6 +397,7 @@ mod tests {
             &info_with("https://evil.example/verkomvpn_latest_all.deb"),
             core_updates::ASSET_DEB,
             d.path(),
+            &|| {},
             &|_| {
                 called.store(true, Ordering::SeqCst);
                 UpdateOutcome::Installed

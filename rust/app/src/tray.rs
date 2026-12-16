@@ -175,9 +175,14 @@ fn build_menu(d: &Data, post: impl Fn(Message) + Clone + Send + 'static) -> Vec<
     }
 
     if let Some(v) = &d.update {
+        // Python: `self.present(); self._start_update()` — a janela abre
+        // e o download comeca
         items.push(item(format!("Atualizar para a versão {v}"), true, {
             let p = post.clone();
-            move |_| p(Message::TrayShow) // a janela abre; o check e' do commit das atualizacoes
+            move |_| {
+                p(Message::TrayShow);
+                p(Message::UpdateStart);
+            }
         }));
     }
 
@@ -209,7 +214,7 @@ pub fn snapshot(state: &AppState) -> Data {
         session: state.session.is_some(),
         last: state.last_profile(),
         profiles,
-        update: None, // chega no commit das atualizacoes (regra 9)
+        update: state.update_info.as_ref().map(|i| i.version.clone()),
     }
 }
 

@@ -17,9 +17,6 @@ mod single_instance;
 mod state;
 mod theme;
 mod tray;
-// o consumo (menu, barra, bandeja) chega no commit da integracao;
-// ate la' o modulo vive isolado, como o Python (updates.py a parte)
-#[allow(dead_code)]
 mod update;
 
 use iced::alignment::Vertical;
@@ -64,6 +61,14 @@ fn boot() -> (AppState, Task<Message>) {
     single_instance::acquire(state.loop_.clone());
     state.tray = tray::spawn(state.loop_.clone()).ok();
     state.sync_tray();
+    // primeira verificacao de atualizacao 5s depois (Python
+    // `timeout_add_seconds(5, ...)`); o ciclo de 12h em diante e'
+    // auto-renovado dentro do `apply` (`UpdateCheckTimer`)
+    let loop_ = state.loop_.clone();
+    state.loop_.call_later(
+        5,
+        Box::new(move || loop_.post_message(Message::UpdateCheckTimer)),
+    );
     (state, iced::system::theme().map(Message::SystemTheme))
 }
 
@@ -572,6 +577,10 @@ fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
     if state.about_open {
         return about_view(state);
     }
+    // modal "atualizado" (Python `AlertDialog`): ocupa a janela sozinho
+    if let Some(v) = &state.update_done {
+        return update_done_view(state, v);
+    }
     let dark = state.dark();
     let busy = state.session.is_some();
     let mut items: Vec<Element<'a, Message>> = Vec::new();
@@ -589,6 +598,33 @@ fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
         .width(Length::Fill)
         .into(),
     );
+
+    // aviso de atualizacao (Python `update_bar`): logo apos o cabecalho,
+    // antes do cartao de conexoes. "Depois" so' esconde; o "Atualizar"
+    // desabilita durante o download (Python `set_sensitive(False)`)
+    if let Some(info) = state.update_info.as_ref() {
+        if !state.update_bar_hidden {
+            items.push(card(
+                iced::widget::row![
+                    text(format!(
+                        "Nova versão {} disponível (você tem a {}).",
+                        info.version,
+                        verkomvpn_core::VERSION
+                    ))
+                    .size(13)
+                    .width(Length::Fill)
+                    .height(Length::Shrink),
+                    iced::widget::button(text("Atualizar").size(13))
+                        .on_press_maybe((!state.update_running).then_some(Message::UpdateStart)),
+                    iced::widget::button(text("Depois").size(13)).on_press(Message::UpdateLater),
+                ]
+                .spacing(8)
+                .align_y(Vertical::Center)
+                .width(Length::Fill),
+                dark,
+            ));
+        }
+    }
 
     // menu ☰ (Python: `MenuButton` com 3 secoes). O iced 0.14 nao tem
     // dropdown proprio: o cartao desce alinhado a direita, sob o botao;
@@ -886,10 +922,14 @@ fn menu_column<'a>(state: &'a AppState) -> iced::widget::Column<'a, Message> {
         state.pref_bool("check_updates"),
         Message::MenuCheckUpdates(!state.pref_bool("check_updates")),
     ));
-    // secao 2 — ferramentas (Python `tools`). "Verificar atualizações
-    // agora" chega no commit das atualizações (regra 9 + discordancia do
-    // Python com a spec: o `_start_update` usa `pkexec`, a spec proibe).
+    // secao 2 — ferramentas (Python `tools`)
     col = col.push(sep(dark));
+    col = col.push(menu_row(
+        dark,
+        "Verificar atualizações agora",
+        false,
+        Message::MenuCheckUpdatesNow,
+    ));
     col = col.push(menu_row(
         dark,
         "Importar backup do FortiClient…",
@@ -975,6 +1015,62 @@ fn about_view<'a>(state: &'a AppState) -> Element<'a, Message> {
                             pal(dark, "brand"),
                             Message::AboutClosed
                         )
+                    ]
+                    .spacing(8),
+                ]
+                .spacing(0),
+                dark,
+            ),
+            space::Space::new(),
+        ]
+        .width(Length::Fill)
+        .spacing(0),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+/// Modal "atualizado" (Python `_update_installed` + `AlertDialog`):
+/// "Depois" fecha (o `update_info` ja' saiu, a bandeja sem o item);
+/// "Reiniciar agora" troca o processo (Python `os.execv` — e o padrao
+/// do dialog, por isso fica a direita, como o "Fechar" do Sobre).
+fn update_done_view<'a>(state: &'a AppState, version: &'a str) -> Element<'a, Message> {
+    let dark = state.dark();
+    container(
+        iced::widget::column![
+            space::Space::new(),
+            card(
+                iced::widget::column![
+                    text(format!(
+                        "{} atualizado para a versão {version}",
+                        autostart::APP_NAME
+                    ))
+                    .size(18)
+                    .width(Length::Fill),
+                    text("Reinicie o app para usar a versão nova.")
+                        .size(13)
+                        .color(pal(dark, "muted"))
+                        .width(Length::Fill),
+                    space::Space::new().height(10),
+                    iced::widget::row![
+                        space::Space::new(),
+                        small_button(
+                            "Depois",
+                            pal(dark, "hover"),
+                            pal(dark, "text"),
+                            pal(dark, "border"),
+                            Message::UpdateDoneLater
+                        ),
+                        small_button(
+                            "Reiniciar agora",
+                            pal(dark, "brand"),
+                            Color::WHITE,
+                            pal(dark, "brand"),
+                            Message::UpdateDoneRestart
+                        ),
                     ]
                     .spacing(8),
                 ]

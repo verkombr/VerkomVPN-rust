@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 use verkomvpn_core::config::Config;
 use verkomvpn_core::gateway;
 use verkomvpn_core::session::{self, Backend, Session};
+use verkomvpn_core::updates as core_updates;
 use verkomvpn_core::{engine_label, PROBE_TIMEOUT};
 
 use crate::backend::{self, Pty};
@@ -171,6 +172,25 @@ pub enum Message {
     /// Seletor de arquivo respondeu: caminho do `.conf` (ou `None` =
     /// cancelado; Python `_on_backup_chosen`).
     BackupChosen(Option<std::path::PathBuf>),
+    /// Menu ☰: "Verificar atualizações agora" (Python `_check_updates(True)`).
+    MenuCheckUpdatesNow,
+    /// Verificacao de atualizacao: 5s apos o boot e depois a cada
+    /// `CHECK_INTERVAL` (Python `GLib.timeout_add_seconds`).
+    UpdateCheckTimer,
+    /// A consulta terminou: versao nova (ou `None` = atual) e erro
+    /// (Python `_update_checked`).
+    UpdateChecked(Option<core_updates::UpdateInfo>, Option<String>, bool),
+    /// Barra "Nova versão…": "Atualizar" (Python `_start_update`).
+    UpdateStart,
+    /// Barra "Nova versão…": "Depois" — esconde a barra; o `update_info`
+    /// permanece (o item da bandeja continua valendo, como no Python).
+    UpdateLater,
+    /// Baixar + instalar terminou (Python `_update_installed`/`_update_failed`).
+    UpdateFinished(crate::update::UpdateOutcome),
+    /// Modal "atualizado": "Depois".
+    UpdateDoneLater,
+    /// Modal "atualizado": "Reiniciar agora" (Python `os.execv`).
+    UpdateDoneRestart,
 }
 
 impl fmt::Debug for Message {
@@ -242,6 +262,17 @@ impl fmt::Debug for Message {
             Message::AboutClosed => f.write_str("AboutClosed"),
             Message::ImportBackup => f.write_str("ImportBackup"),
             Message::BackupChosen(_) => f.write_str("BackupChosen"),
+            Message::MenuCheckUpdatesNow => f.write_str("MenuCheckUpdatesNow"),
+            Message::UpdateCheckTimer => f.write_str("UpdateCheckTimer"),
+            // `UpdateInfo` nao e' `Debug`; mostra so' o erro e se era manual
+            Message::UpdateChecked(_, e, m) => {
+                f.debug_tuple("UpdateChecked").field(e).field(m).finish()
+            }
+            Message::UpdateStart => f.write_str("UpdateStart"),
+            Message::UpdateLater => f.write_str("UpdateLater"),
+            Message::UpdateFinished(o) => f.debug_tuple("UpdateFinished").field(o).finish(),
+            Message::UpdateDoneLater => f.write_str("UpdateDoneLater"),
+            Message::UpdateDoneRestart => f.write_str("UpdateDoneRestart"),
         }
     }
 }
@@ -432,6 +463,17 @@ pub struct AppState {
     /// Texto de diagnostico aguardando a area de transferencia
     /// (o `update` do main transforma em tarefa do iced).
     pub pending_clipboard: Option<String>,
+    /// Versao nova descoberta na verificacao (Python `self.update_info`).
+    pub update_info: Option<core_updates::UpdateInfo>,
+    /// Barra "Nova versão…" escondida pelo "Depois" (Python `set_visible`);
+    /// o `update_info` continua valendo (bandeja).
+    pub update_bar_hidden: bool,
+    /// Download/instalacao em andamento (botao "Atualizar" desabilitado).
+    pub update_running: bool,
+    /// Modal "atualizado" aberto: a versao instalada (Python `AlertDialog`).
+    pub update_done: Option<String>,
+    /// Rede da verificacao (injetavel nos testes; producao: `update::Http`).
+    pub update_fetcher: Arc<dyn core_updates::Fetcher + Send + Sync>,
 }
 
 impl AppState {
@@ -482,6 +524,11 @@ impl AppState {
             menu_open: false,
             about_open: false,
             pending_clipboard: None,
+            update_info: None,
+            update_bar_hidden: false,
+            update_running: false,
+            update_done: None,
+            update_fetcher: Arc::new(crate::update::Http),
         }
     }
 
@@ -524,6 +571,11 @@ impl AppState {
             menu_open: false,
             about_open: false,
             pending_clipboard: None,
+            update_info: None,
+            update_bar_hidden: false,
+            update_running: false,
+            update_done: None,
+            update_fetcher: Arc::new(crate::update::Http),
         }
     }
 
@@ -679,6 +731,25 @@ impl AppState {
                 });
             }
             Message::BackupChosen(path) => self.import_backup(path),
+            Message::MenuCheckUpdatesNow => {
+                self.menu_open = false;
+                self.start_check(true);
+            }
+            Message::UpdateCheckTimer => {
+                self.start_check(false);
+                // proximo ciclo (Python `timeout_add_seconds(CHECK_INTERVAL)`)
+                let loop_ = self.loop_.clone();
+                self.loop_.call_later(
+                    core_updates::CHECK_INTERVAL,
+                    Box::new(move || loop_.post_message(Message::UpdateCheckTimer)),
+                );
+            }
+            Message::UpdateChecked(info, err, manual) => self.update_checked(info, err, manual),
+            Message::UpdateStart => self.start_update(),
+            Message::UpdateLater => self.update_bar_hidden = true,
+            Message::UpdateFinished(o) => self.update_finished(o),
+            Message::UpdateDoneLater => self.update_done = None,
+            Message::UpdateDoneRestart => self.update_restarted(),
         }
     }
 
@@ -1330,6 +1401,133 @@ impl AppState {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let _ = self.connect(&name, user, &pw, false, persistent);
+    }
+
+    // ------------------------------------------------------ atualizacoes ---
+    /// "Verificar atualizações agora" / timer (Python `_check_updates`).
+    /// Com `check_updates` desligado a verificacao automatica nao consulta
+    /// o GitHub — so' a manual (`manual=true`) vai (spec, item 7).
+    pub fn start_check(&mut self, manual: bool) {
+        if !manual && !self.pref_bool("check_updates") {
+            return;
+        }
+        if manual {
+            self.status = "Verificando atualizações…".into();
+        }
+        let f = self.update_fetcher.clone();
+        let loop_ = self.loop_.clone();
+        std::thread::spawn(move || {
+            // Python: `updates.check()` com timeout 8s
+            let res = core_updates::check(f.as_ref(), 8);
+            let err = res.as_ref().err().map(|e| e.0.clone());
+            loop_.post_message(Message::UpdateChecked(res.ok().flatten(), err, manual));
+        });
+    }
+
+    /// Resposta da consulta (Python `_update_checked`).
+    fn update_checked(
+        &mut self,
+        info: Option<core_updates::UpdateInfo>,
+        err: Option<String>,
+        manual: bool,
+    ) {
+        if let Some(e) = err {
+            if manual {
+                self.status = format!("Não foi possível verificar: {e}");
+            }
+            return;
+        }
+        let Some(info) = info else {
+            if manual {
+                self.status = format!(
+                    "Você já está na versão mais recente ({}).",
+                    verkomvpn_core::VERSION
+                );
+            }
+            return;
+        };
+        let first = self.update_info.is_none();
+        let notify_body = format!("Nova versão {} disponível.", info.version);
+        self.update_info = Some(info);
+        self.update_bar_hidden = false;
+        self.sync_tray();
+        if first || manual {
+            // Python: notificação `(APP_NAME, "Nova versão … disponível.")`;
+            // a entrega segue o caminho de notificacao do app
+            self.pending_notify = Some((crate::autostart::APP_NAME.to_string(), notify_body));
+        }
+    }
+
+    /// "Atualizar" (Python `_start_update`).
+    fn start_update(&mut self) {
+        let Some(info) = self.update_info.clone() else {
+            return;
+        };
+        if self.session.is_some() {
+            self.status = "Desconecte a VPN antes de atualizar.".into();
+            return;
+        }
+        if !backend::using_helper() {
+            // app sem o helper (codigo-fonte): mostra onde baixar e para
+            // (Python `Gtk.UriLauncher(info.page)`); nao instala
+            crate::update::open_page(&info.page);
+            return;
+        }
+        self.update_running = true;
+        self.status = format!("Baixando a versão {}…", info.version);
+        let f = self.update_fetcher.clone();
+        let loop_ = self.loop_.clone();
+        let loop2 = loop_.clone();
+        std::thread::spawn(move || {
+            // pasta nova e privada por atualizacao (0700)
+            let dir = crate::update::update_dir();
+            let out = crate::update::download_and_install(
+                f.as_ref(),
+                &info,
+                core_updates::ASSET_DEB,
+                &dir,
+                &move || {
+                    // "Instalando…" aparece DEPOIS do download, antes do
+                    // pkexec (Python seta o status la no meio do fluxo)
+                    loop2.post_message(Message::Status(
+                        "Instalando (o sistema vai pedir a sua senha)…".into(),
+                    ));
+                },
+                &|p| crate::update::run_pkexec_install(p),
+            );
+            loop_.post_message(Message::UpdateFinished(out));
+        });
+    }
+
+    /// Fim do fluxo (Python `_update_installed` / `_update_failed`).
+    fn update_finished(&mut self, o: crate::update::UpdateOutcome) {
+        self.update_running = false;
+        match o {
+            crate::update::UpdateOutcome::Installed => {
+                // Python: barra escondida, `update_info=None`, bandeja,
+                // dialogo "atualizado" com botao de reiniciar
+                let info = self.update_info.take();
+                self.update_done = info.map(|i| i.version);
+                self.sync_tray();
+            }
+            // pkexec 126/127 (spec, item 5): o app segue normal
+            crate::update::UpdateOutcome::Cancelled => {
+                self.status = "Atualização cancelada.".into();
+            }
+            crate::update::UpdateOutcome::Failed(msg) => {
+                self.status = format!("Atualização não concluída: {msg}");
+            }
+        }
+    }
+
+    /// Modal "atualizado": "Reiniciar agora" (Python `os.execv`).
+    fn update_restarted(&mut self) {
+        let done = self.update_done.take().is_some();
+        // Python: so' reinicia sem sessao ativa; `execv` falhou (binario
+        // ausente) e o app segue aberto — mostro o motivo no status
+        if done && self.session.is_none() && !crate::update::restart_app() {
+            self.status = "Não foi possível reiniciar o app.".into();
+        }
     }
 
     /// Roda um ciclo do loop (drain + timers + caixa de entrada), ate esvaziar.
