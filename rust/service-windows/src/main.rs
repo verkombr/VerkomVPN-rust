@@ -6,7 +6,8 @@
 //! (host, porta, usuario, certificado), monta sempre o MESMO comando e roda
 //! o OpenConnect, repassando saida e senha/token. O nucleo testavel
 //! (protocolo, uma conexao por vez, logout/kill) vive em
-//! `verkomvpn_core::servicecore`/`protocol`; aqui fica o Win32.
+//! `verkomvpn_core::servicecore`/`protocol`; a crate `verkomvpn_service`
+//! tem o Win32.
 //!
 //! Linha de comando (o instalador usa):
 //!     VerkomVPN-Service.exe --install     registra (inicio automatico) e inicia
@@ -15,24 +16,9 @@
 //!     VerkomVPN-Service.exe --selftest    usado pelo CI
 //!     VerkomVPN-Service.exe               (sem args) roda como servico
 
-mod args;
-// no Windows, o corpo do servico usa o log e o pipe; no Linux, so' a
-// logica pura do pipe (SDDL, codigos EOF) e testada
-#[cfg_attr(not(windows), allow(dead_code))]
-mod log;
-#[cfg_attr(not(windows), allow(dead_code))]
-mod pipe;
-#[cfg_attr(not(windows), allow(dead_code))]
-mod runner;
-// o corpo do servico so' existe no Windows
+use verkomvpn_service::args;
 #[cfg(windows)]
-mod scm;
-#[cfg(windows)]
-mod selftest;
-#[cfg(windows)]
-mod server;
-#[cfg(windows)]
-mod svc;
+use verkomvpn_service::{scm, selftest, svc};
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
