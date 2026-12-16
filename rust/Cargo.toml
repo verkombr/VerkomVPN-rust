@@ -1,11 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["core"]
+members = ["core", "app"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
+
 
 [workspace.dependencies]
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -17,3 +18,10 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-pki-types = "1"
 rustc_version = "0.4"
 tempfile = "3"
+# app (fase 2)
+iced = "0.13"
+ksni = "0.3"
+secret-service = { version = "6", features = ["crypto-rust"] }
+directories = "6"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+nix = { version = "0.32", features = ["process", "term", "signal", "fs"] }

@@ -1,0 +1,16 @@
+[package]
+name = "verkomvpn-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Interface do VerkomVPN (janela + bandeja) no Linux"
+
+[dependencies]
+verkomvpn-core = { path = "../core" }
+serde_json.workspace = true
+iced.workspace = true
+ksni.workspace = true
+secret-service.workspace = true
+directories.workspace = true
+ureq = { workspace = true }
+nix.workspace = true
