@@ -86,6 +86,11 @@ fn update(state: &mut AppState, message: Message) -> Task<Message> {
         state.quitting = false;
         return iced::exit();
     }
+    if let Some(text) = state.pending_clipboard.take() {
+        // "Copiar diagnóstico" (Python `_copy_diagnostics`): grava na
+        // area de transferencia; o texto ja' esta' redigido pelo core
+        return iced::clipboard::write(text);
+    }
     if state.pending_show {
         state.pending_show = false;
         return state.show_window_task();
@@ -560,18 +565,39 @@ fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
     if let Some(name) = &state.delete_confirm {
         return delete_view(state, name);
     }
+    if state.about_open {
+        return about_view(state);
+    }
     let dark = state.dark();
     let busy = state.session.is_some();
     let mut items: Vec<Element<'a, Message>> = Vec::new();
 
-    // cabecalho: titulo a esquerda + selo a direita (Python `header`)
+    // cabecalho: titulo a esquerda + ☰ + selo a direita (Python `header`)
     items.push(
-        iced::widget::row![text(autostart::APP_NAME).size(20), pill(state)]
-            .spacing(8)
-            .align_y(Vertical::Center)
-            .width(Length::Fill)
-            .into(),
+        iced::widget::row![
+            text(autostart::APP_NAME).size(20),
+            space::Space::new(),
+            icon_button(dark, "☰", "Menu", Some(Message::MenuToggled)),
+            pill(state)
+        ]
+        .spacing(8)
+        .align_y(Vertical::Center)
+        .width(Length::Fill)
+        .into(),
     );
+
+    // menu ☰ (Python: `MenuButton` com 3 secoes). O iced 0.14 nao tem
+    // dropdown proprio: o cartao desce alinhado a direita, sob o botao;
+    // cada acao o fecha e clicar fora tambem (MouseArea no resto da tela)
+    if state.menu_open {
+        // o cartao do menu e o container (o `card` ja' devolve Element)
+        items.push(
+            container(card(menu_column(state), dark))
+                .width(Length::Fixed(280.0))
+                .align_x(Alignment::End)
+                .into(),
+        );
+    }
 
     // dialogo: certificado mudou (regra 3) — "Cancelar" e o padrao (Python)
     if let Some(c) = &state.cert {
@@ -789,7 +815,19 @@ fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
         ));
     }
 
-    container(column(items).spacing(12).padding(iced::Padding {
+    // menu aberto: o resto da tela fecha ele ao clicar fora (Python: o
+    // `MenuButton` cai no clique fora); o botao clicado continua agindo
+    let mut prefix = items.split_off(0);
+    let rest = prefix.split_off(if state.menu_open { 2 } else { 1 });
+    let rest: Element<'a, Message> = column(rest).spacing(12).into();
+    let rest = if state.menu_open {
+        MouseArea::new(rest).on_press(Message::MenuToggled).into()
+    } else {
+        rest
+    };
+    let mut all = prefix;
+    all.push(rest);
+    container(column(all).spacing(12).padding(iced::Padding {
         top: 4.0,
         right: 16.0,
         bottom: 12.0,
@@ -797,5 +835,150 @@ fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
     }))
     .width(Length::Fill)
     .height(Length::Fill)
+    .into()
+}
+
+/// Conteudo do menu ☰, na ordem do Python (`Gio.Menu`): secao de
+/// preferencias (tema, motor padrão, autostart, esconder, atualizações),
+/// ferramentas (diagnóstico) e "sobre". "✓" marca o item ativo.
+fn menu_column<'a>(state: &'a AppState) -> iced::widget::Column<'a, Message> {
+    let dark = state.dark();
+    // secao 1 — preferencias (Python `prefs`). Sem submenu no iced 0.14:
+    // os itens dos submenus "Tema"/"Motor padrão" aparecem na propria
+    // lista, na ordem do Python, com ✓ no ativo
+    let mut col = iced::widget::column![menu_header(dark, "Tema")].spacing(2);
+    for (key, label) in verkomvpn_core::gateway::THEME_LABELS {
+        col = col.push(menu_row(
+            dark,
+            label,
+            state.theme_choice == crate::theme::Choice::from_config(Some(key)),
+            Message::MenuTheme(key.to_string()),
+        ));
+    }
+    col = col.push(menu_header(dark, "Motor padrão"));
+    for e in verkomvpn_core::ENGINES {
+        col = col.push(menu_row(
+            dark,
+            verkomvpn_core::engine_label(e),
+            e == state.config.default_engine(),
+            Message::MenuDefaultEngine(e.to_string()),
+        ));
+    }
+    col = col.push(menu_row(
+        dark,
+        "Iniciar com o sistema",
+        crate::autostart::enabled(),
+        Message::MenuAutostart(!crate::autostart::enabled()),
+    ));
+    col = col.push(menu_row(
+        dark,
+        "Esconder a janela ao conectar",
+        state.pref_bool("hide_on_connect"),
+        Message::MenuHideOnConnect(!state.pref_bool("hide_on_connect")),
+    ));
+    col = col.push(menu_row(
+        dark,
+        "Verificar atualizações automaticamente",
+        state.pref_bool("check_updates"),
+        Message::MenuCheckUpdates(!state.pref_bool("check_updates")),
+    ));
+    // secao 2 — ferramentas (Python `tools`); "Importar backup do
+    // FortiClient…" e "Verificar atualizações agora" chegam no commit
+    // seguinte (precisam de seletor de arquivo e rede)
+    col = col.push(sep(dark));
+    col = col.push(menu_row(
+        dark,
+        "Copiar diagnóstico",
+        false,
+        Message::MenuDiagnostics,
+    ));
+    // secao 3 — sobre (Python `about_sec`)
+    col = col.push(sep(dark));
+    let about = format!("Sobre o {}", autostart::APP_NAME);
+    col = col.push(menu_row(dark, &about, false, Message::MenuAbout));
+    col
+}
+
+/// Linha clicavel do menu ☰ ("✓ " no inicio quando ativa).
+fn menu_row(dark: bool, label: &str, is_checked: bool, msg: Message) -> Element<'static, Message> {
+    let shown = if is_checked {
+        format!("✓ {label}")
+    } else {
+        label.to_string()
+    };
+    MouseArea::new(
+        container(text(shown).size(13).color(pal(dark, "text")))
+            .padding([6, 10])
+            .width(Length::Fill),
+    )
+    .on_press(msg)
+    .into()
+}
+
+/// Titulo de "submenu" do menu — no iced 0.14 e' um rotulo fixo
+/// (Python: `append_submenu` "Tema"/"Motor padrão").
+fn menu_header<'a>(dark: bool, label: &'a str) -> Element<'a, Message> {
+    container(text(label).size(12).color(pal(dark, "faint")))
+        .padding(iced::Padding {
+            top: 8.0,
+            right: 10.0,
+            bottom: 2.0,
+            left: 10.0,
+        })
+        .width(Length::Fill)
+        .into()
+}
+
+/// Separador entre as secoes do menu (Python: `append_section`).
+fn sep(_dark: bool) -> Element<'static, Message> {
+    // 0.14: o construtor e' `rule::horizontal(largura/altura em px)`
+    iced::widget::rule::horizontal(1.0).into()
+}
+
+/// Modal "Sobre" (Python `_on_about`/`AboutDialog`): nome, versao,
+/// o que o app e' e a licenca.
+fn about_view<'a>(state: &'a AppState) -> Element<'a, Message> {
+    let dark = state.dark();
+    container(
+        iced::widget::column![
+            space::Space::new(),
+            card(
+                iced::widget::column![
+                    text(autostart::APP_NAME).size(18),
+                    text(format!("Versão {}", verkomvpn_core::VERSION))
+                        .size(13)
+                        .color(pal(dark, "muted")),
+                    space::Space::new().height(6),
+                    text("Cliente SSL-VPN FortiGate com failover e 2FA.")
+                        .size(13)
+                        .width(Length::Fill),
+                    text("Licença Apache-2.0")
+                        .size(13)
+                        .color(pal(dark, "muted")),
+                    space::Space::new().height(10),
+                    iced::widget::row![
+                        space::Space::new(),
+                        small_button(
+                            "Fechar",
+                            pal(dark, "brand"),
+                            Color::WHITE,
+                            pal(dark, "brand"),
+                            Message::AboutClosed
+                        )
+                    ]
+                    .spacing(8),
+                ]
+                .spacing(0),
+                dark,
+            ),
+            space::Space::new(),
+        ]
+        .width(Length::Fill)
+        .spacing(0),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center)
     .into()
 }

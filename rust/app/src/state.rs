@@ -8,6 +8,7 @@
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
+use serde_json::{Map, Value};
 use verkomvpn_core::config::Config;
 use verkomvpn_core::gateway;
 use verkomvpn_core::session::{self, Backend, Session};
@@ -145,6 +146,25 @@ pub enum Message {
     EditorSave,
     /// Editor: "Cancelar".
     EditorCancel,
+    /// Menu ☰ do cabecalho: abrir/fechar (Python `MenuButton`).
+    MenuToggled,
+    /// Menu ☰: item do submenu "Tema" (system/light/dark).
+    MenuTheme(String),
+    /// Menu ☰: item do submenu "Motor padrão" (global; o proprio do
+    /// perfil continua valendo para ele).
+    MenuDefaultEngine(String),
+    /// Menu ☰: "Iniciar com o sistema" (.desktop do autostart).
+    MenuAutostart(bool),
+    /// Menu ☰: "Esconder a janela ao conectar" (`hide_on_connect`, padrao on).
+    MenuHideOnConnect(bool),
+    /// Menu ☰: "Verificar atualizações automaticamente" (`check_updates`, padrao on).
+    MenuCheckUpdates(bool),
+    /// Menu ☰: "Copiar diagnóstico" (colagem; regra 7 — sem dados sensíveis).
+    MenuDiagnostics,
+    /// Menu ☰: "Sobre o VerkomVPN" (modal).
+    MenuAbout,
+    /// "Sobre": "Fechar".
+    AboutClosed,
 }
 
 impl fmt::Debug for Message {
@@ -205,6 +225,15 @@ impl fmt::Debug for Message {
             Message::EditorRowRemove(i) => f.debug_tuple("EditorRowRemove").field(i).finish(),
             Message::EditorSave => f.write_str("EditorSave"),
             Message::EditorCancel => f.write_str("EditorCancel"),
+            Message::MenuToggled => f.write_str("MenuToggled"),
+            Message::MenuTheme(t) => f.debug_tuple("MenuTheme").field(t).finish(),
+            Message::MenuDefaultEngine(e) => f.debug_tuple("MenuDefaultEngine").field(e).finish(),
+            Message::MenuAutostart(v) => f.debug_tuple("MenuAutostart").field(v).finish(),
+            Message::MenuHideOnConnect(v) => f.debug_tuple("MenuHideOnConnect").field(v).finish(),
+            Message::MenuCheckUpdates(v) => f.debug_tuple("MenuCheckUpdates").field(v).finish(),
+            Message::MenuDiagnostics => f.write_str("MenuDiagnostics"),
+            Message::MenuAbout => f.write_str("MenuAbout"),
+            Message::AboutClosed => f.write_str("AboutClosed"),
         }
     }
 }
@@ -388,6 +417,13 @@ pub struct AppState {
     /// Combo "Motor" do editor (iced 0.14 e' stateful: as opcoes ficam
     /// no State e sao reconstruidas quando o editor abre).
     pub engine_box: iced::widget::combo_box::State<String>,
+    /// Menu ☰ do cabecalho aberto.
+    pub menu_open: bool,
+    /// Modal "Sobre o VerkomVPN" aberto.
+    pub about_open: bool,
+    /// Texto de diagnostico aguardando a area de transferencia
+    /// (o `update` do main transforma em tarefa do iced).
+    pub pending_clipboard: Option<String>,
 }
 
 impl AppState {
@@ -435,6 +471,9 @@ impl AppState {
             editor: None,
             delete_confirm: None,
             engine_box: iced::widget::combo_box::State::new(Vec::new()),
+            menu_open: false,
+            about_open: false,
+            pending_clipboard: None,
         }
     }
 
@@ -474,6 +513,9 @@ impl AppState {
             editor: None,
             delete_confirm: None,
             engine_box: iced::widget::combo_box::State::new(Vec::new()),
+            menu_open: false,
+            about_open: false,
+            pending_clipboard: None,
         }
     }
 
@@ -576,7 +618,118 @@ impl AppState {
             }),
             Message::EditorSave => self.editor_save(),
             Message::EditorCancel => self.editor_cancel(),
+            // O toggle cobre o ☰ e o "clique fora" (a area que envolve o
+            // resto da tela so' existe com o menu aberto: abrir->fechar).
+            Message::MenuToggled => self.menu_open = !self.menu_open,
+            // Cada acao fecha o menu (Python: acao ativa e o dropdown cai).
+            Message::MenuTheme(v) => {
+                self.menu_open = false;
+                self.menu_theme(&v);
+            }
+            Message::MenuDefaultEngine(v) => {
+                self.menu_open = false;
+                self.menu_default_engine(&v);
+            }
+            Message::MenuAutostart(v) => {
+                self.menu_open = false;
+                self.menu_autostart(v);
+            }
+            Message::MenuHideOnConnect(v) => {
+                self.menu_open = false;
+                self.set_pref("hide_on_connect", v);
+            }
+            Message::MenuCheckUpdates(v) => {
+                self.menu_open = false;
+                self.set_pref("check_updates", v);
+            }
+            Message::MenuDiagnostics => {
+                self.menu_open = false;
+                self.pending_clipboard = Some(self.diagnostics_text());
+                // Python `_copy_diagnostics`: o aviso vai no status
+                self.status = "Diagnóstico copiado (sem endereços, usuários \
+                               ou senhas). Cole no chamado ou na issue do \
+                               GitHub."
+                    .into();
+            }
+            Message::MenuAbout => {
+                self.menu_open = false;
+                self.about_open = true;
+            }
+            Message::AboutClosed => self.about_open = false,
         }
+    }
+
+    // --------------------------------------------------------- menu ☰ ---
+    /// Bool de preferencia da config (Python `self.cfg.get(key, True)`).
+    pub fn pref_bool(&self, key: &str) -> bool {
+        self.config
+            .data
+            .get(key)
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    }
+
+    /// Grava um bool de preferencia (Python `_on_bool_pref`: grava e salva).
+    fn set_pref(&mut self, key: &str, value: bool) {
+        if let Some(o) = self.config.data.as_object_mut() {
+            o.insert(key.to_string(), Value::Bool(value));
+        }
+        let _ = self.config.save(); // Python: sem tratamento de erro
+    }
+
+    /// "Tema" (Python `_on_theme`): grava e aplica na hora.
+    fn menu_theme(&mut self, value: &str) {
+        self.theme_choice = crate::theme::Choice::from_config(Some(value));
+        if let Some(o) = self.config.data.as_object_mut() {
+            o.insert("theme".to_string(), Value::String(value.to_string()));
+        }
+        let _ = self.config.save();
+    }
+
+    /// "Motor padrão" (Python `_on_default_engine`).
+    fn menu_default_engine(&mut self, engine: &str) {
+        if !verkomvpn_core::ENGINES.contains(&engine) {
+            return;
+        }
+        if let Some(o) = self.config.data.as_object_mut() {
+            o.insert(
+                "default_engine".to_string(),
+                Value::String(engine.to_string()),
+            );
+        }
+        let _ = self.config.save();
+        self.status = format!(
+            "Motor padrão: {}. Conexões com motor próprio não mudam.",
+            engine_label(engine)
+        );
+    }
+
+    /// "Iniciar com o sistema" (Python `_on_autostart`).
+    fn menu_autostart(&mut self, value: bool) {
+        if let Err(e) = crate::autostart::set(value) {
+            self.status = format!("Não foi possível alterar o início automático: {e}");
+        }
+    }
+
+    /// Texto do diagnóstico (Python `_copy_diagnostics`): as regras de
+    /// redacao ficam no core (regra 7 — nada de enderecos/usuario/senha).
+    fn diagnostics_text(&self) -> String {
+        let mut settings = Map::new();
+        settings.insert(
+            "Motor padrão".into(),
+            Value::String(engine_label(self.config.default_engine()).into()),
+        );
+        settings.insert(
+            "Bandeja disponível".into(),
+            Value::Bool(self.tray.is_some()),
+        );
+        verkomvpn_core::diagnostics::build(
+            &self.log.join("\n"),
+            &self.config.profiles(),
+            &[],
+            &settings,
+            os_name().as_deref(),
+        )
     }
 
     /// Nomes visiveis na lista: ordenados por minúsculas + filtro da busca
@@ -1132,6 +1285,24 @@ impl AppState {
             queue.extend(self.loop_.next_messages());
         }
     }
+}
+
+/// Nome do sistema para o diagnóstico (Python `_os_name`):
+/// `PRETTY_NAME (kernel)`; `None` se `/etc/os-release` nao existir.
+fn os_name() -> Option<String> {
+    let text = std::fs::read_to_string("/etc/os-release").ok()?;
+    let pretty = text
+        .lines()
+        .find_map(|l| l.strip_prefix("PRETTY_NAME="))
+        .map(|v| v.trim_matches('"').to_string())
+        .unwrap_or_else(|| "Linux".to_string());
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .ok()
+        .map(|v| v.trim().to_string());
+    Some(match release {
+        Some(r) => format!("{pretty} ({r})"),
+        None => pretty,
+    })
 }
 
 #[cfg(test)]
@@ -1895,5 +2066,114 @@ mod tests {
         st.apply(Message::EditorDelete);
         assert!(st.delete_confirm.is_none());
         assert_eq!(st.status, "Selecione a conexão que quer excluir.");
+    }
+
+    // --------------------------------------------------------- menu ☰ ---
+
+    /// "Tema" grava na config, aplica na hora e fecha o menu
+    /// (Python `_on_theme`).
+    #[test]
+    fn menu_theme_persists_and_applies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        st.apply(Message::MenuToggled);
+        assert!(st.menu_open);
+        st.apply(Message::MenuTheme("dark".into()));
+        assert!(!st.menu_open);
+        assert_eq!(st.theme_choice, crate::theme::Choice::Dark);
+        assert_eq!(st.config.data["theme"], json!("dark"));
+        // a gravacao chegou no arquivo 0600
+        let cfg = std::fs::read_to_string(st.config.path).unwrap();
+        assert!(cfg.contains("\"theme\": \"dark\""));
+    }
+
+    /// "Motor padrão" valida, grava e avisa no status
+    /// (Python `_on_default_engine`); motor inexistente e ignorado.
+    #[test]
+    fn menu_default_engine_persists_and_sets_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        st.apply(Message::MenuDefaultEngine("nada".into()));
+        assert!(st.config.data.get("default_engine").is_none());
+        st.apply(Message::MenuDefaultEngine(
+            verkomvpn_core::ENGINE_OPENFORTIVPN.into(),
+        ));
+        assert_eq!(
+            st.config.data["default_engine"],
+            json!(verkomvpn_core::ENGINE_OPENFORTIVPN)
+        );
+        assert_eq!(
+            st.status,
+            "Motor padrão: openfortivpn. Conexões com motor próprio não mudam."
+        );
+    }
+
+    /// "Esconder a janela ao conectar"/"Verificar atualizações
+    /// automaticamente": default ON (Python `cfg.get(key, True)`), toggle
+    /// grava (Python `_on_bool_pref`).
+    #[test]
+    fn bool_prefs_default_true_and_persist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        assert!(st.pref_bool("hide_on_connect"));
+        assert!(st.pref_bool("check_updates"));
+        st.apply(Message::MenuHideOnConnect(false));
+        st.apply(Message::MenuCheckUpdates(false));
+        assert_eq!(st.config.data["hide_on_connect"], json!(false));
+        assert_eq!(st.config.data["check_updates"], json!(false));
+        assert!(!st.pref_bool("hide_on_connect"));
+        assert!(!st.pref_bool("check_updates"));
+        assert!(!st.menu_open);
+    }
+
+    /// "Copiar diagnóstico" fecha o menu e deixa o texto na fila da
+    /// area de transferencia, ja' redigido (regra 7).
+    #[test]
+    fn menu_diagnostics_queues_redacted_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        // `joao.silva` e' o usuario do perfil: o redact so' troca segredos
+        // conhecidos (gateways/usuarios/nomes dos perfis)
+        st.config.data["profiles"]["Cliente Exemplo"]["user"] = json!("joao.silva");
+        st.log
+            .push("conectando a 127.0.0.1:1 como joao.silva".into());
+        st.apply(Message::MenuDiagnostics);
+        assert!(!st.menu_open);
+        assert_eq!(
+            st.status,
+            "Diagnóstico copiado (sem endereços, usuários ou senhas). \
+             Cole no chamado ou na issue do GitHub."
+        );
+        let text = st.pending_clipboard.take().expect("texto na fila");
+        assert!(text.contains("VerkomVPN"));
+        assert!(!text.contains("joao.silva"));
+        assert!(text.contains("<usuario>"));
+        // 127.0.0.1 e o gateway do perfil: vira <gateway> (se fosse um IP
+        // qualquer, o redact o trocaria por x.x.x.x)
+        assert!(text.contains("<gateway>:1"));
+        assert!(!text.contains("127.0.0.1"));
+    }
+
+    /// "Sobre" abre o modal; "Fechar" fecha (Python `_on_about`).
+    #[test]
+    fn about_opens_and_closes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        st.apply(Message::MenuAbout);
+        assert!(!st.menu_open);
+        assert!(st.about_open);
+        st.apply(Message::AboutClosed);
+        assert!(!st.about_open);
+    }
+
+    /// `/etc/os-release` presente: nome do sistema com o kernel
+    /// (Python `_os_name`).
+    #[test]
+    fn os_name_reads_os_release() {
+        if !std::path::Path::new("/etc/os-release").exists() {
+            return;
+        }
+        let name = os_name().expect("os-release existe mas os_name() deu None");
+        assert!(!name.is_empty());
     }
 }

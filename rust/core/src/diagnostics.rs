@@ -107,7 +107,20 @@ pub fn build(
         format!("Conexões cadastradas: {}", profiles.len()),
     ];
     for (k, v) in settings {
-        lines.push(format!("{k}: {}", v.as_str().unwrap_or_default()));
+        // como o `f"{k}: {v}"` do Python: string como esta; bool vira
+        // `True`/`False` (ex.: "Bandeja disponível: True")
+        let shown = match v {
+            Value::String(s) => s.as_str(),
+            Value::Bool(b) => {
+                if *b {
+                    "True"
+                } else {
+                    "False"
+                }
+            }
+            _ => "",
+        };
+        lines.push(format!("{k}: {shown}"));
     }
     let mut out = lines.join("\n") + "\n\n===== Log do app =====\n";
     out.push_str(&{
@@ -233,5 +246,14 @@ mod tests {
     #[test]
     fn tail_missing_file() {
         assert!(tail("/nao/existe.log", 60_000).contains("não foi possível ler"));
+    }
+
+    #[test]
+    fn bool_settings_render_like_python() {
+        // Python: `f"{k}: {v}"` imprime `True`/`False` (ex.: a bandeja)
+        let settings = json!({"Bandeja disponível": true, "Motor padrão": "OpenConnect"});
+        let out = build("", &profiles(), &[], settings.as_object().unwrap(), None);
+        assert!(out.contains("Bandeja disponível: True"));
+        assert!(out.contains("Motor padrão: OpenConnect"));
     }
 }

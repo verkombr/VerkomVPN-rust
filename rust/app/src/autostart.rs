@@ -3,10 +3,6 @@
 //! `~/.config/autostart/br.verkom.VerkomVPN.desktop`, executando o app
 //! escondido (`--hidden`): a janela nao abre no login, so a bandeja.
 //!
-//! Tudo aqui e' "ligado ao menu (item Iniciar com o sistema)" no proximo
-//! commit — por ora apenas o `APP_NAME` e' usado (tela e bandeja).
-#![allow(dead_code)]
-
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -48,6 +44,7 @@ pub fn desktop_file() -> PathBuf {
 }
 
 /// Caminho do arquivo usando uma pasta de configuracao dada (testes).
+#[cfg(test)]
 pub fn desktop_file_in(config_home: &Path) -> PathBuf {
     config_home
         .join("autostart")
