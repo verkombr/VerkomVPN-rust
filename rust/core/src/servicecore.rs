@@ -40,6 +40,39 @@ pub trait TimerFactory: Send + Sync {
     fn make(&self, sec: u64, f: Box<dyn Fn() + Send>) -> Box<dyn Timer>;
 }
 
+/// Fabrica de timer de producao: uma thread por timer (Python
+/// `threading.Timer` do `servicecore`). `cancel` so desanexa o handle; a
+/// thread termina depois de `sec` segundos e o callback fica inofensivo
+/// (o nucleo confere se o timer ainda esta instalado antes do `kill`).
+pub struct StdTimerFactory;
+
+struct StdTimer {
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl TimerFactory for StdTimerFactory {
+    fn make(&self, sec: u64, f: Box<dyn Fn() + Send>) -> Box<dyn Timer> {
+        Box::new(StdTimer {
+            thread: Mutex::new(Some(std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(sec));
+                f();
+            }))),
+        })
+    }
+}
+
+impl Timer for StdTimer {
+    fn start(&self) {
+        // criado ja' disparado (a thread e o disparo)
+    }
+    fn cancel(&self) {
+        let _ = self.thread.lock().unwrap().take();
+    }
+    fn fire(&self) {
+        // no timer padrao o disparo e' automatico
+    }
+}
+
 type SendFn = Arc<dyn Fn(&Value) + Send + Sync>;
 type LogFn = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -451,6 +484,36 @@ mod tests {
         c.core.handle(&ok_msg());
         c.core.client_gone();
         assert_eq!(c.runners.lock().unwrap()[0].c.lock().unwrap().interrupts, 1);
+    }
+
+    #[test]
+    fn std_timer_fires_after_delay() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+        let fired = Arc::new(AtomicBool::new(false));
+        let f = Arc::clone(&fired);
+        let t = StdTimerFactory.make(0, Box::new(move || f.store(true, Ordering::SeqCst)));
+        t.start();
+        let fim = Instant::now() + std::time::Duration::from_secs(2);
+        while !fired.load(Ordering::SeqCst) && Instant::now() < fim {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(fired.load(Ordering::SeqCst), "timer de 0s deveria disparar");
+    }
+
+    #[test]
+    fn std_timer_cancel_prevents_fire() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let fired = Arc::new(AtomicBool::new(false));
+        let f = Arc::clone(&fired);
+        let t = StdTimerFactory.make(1, Box::new(move || f.store(true, Ordering::SeqCst)));
+        t.start();
+        t.cancel();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            !fired.load(Ordering::SeqCst),
+            "cancelado, nao dispara no intervalo"
+        );
     }
 
     #[test]
