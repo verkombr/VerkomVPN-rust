@@ -2,6 +2,10 @@
 //!
 //! `~/.config/autostart/br.verkom.VerkomVPN.desktop`, executando o app
 //! escondido (`--hidden`): a janela nao abre no login, so a bandeja.
+//!
+//! Tudo aqui e' "ligado ao menu (item Iniciar com o sistema)" no proximo
+//! commit — por ora apenas o `APP_NAME` e' usado (tela e bandeja).
+#![allow(dead_code)]
 
 use std::fs;
 use std::io;

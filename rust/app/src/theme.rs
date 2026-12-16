@@ -33,6 +33,8 @@ impl Choice {
     }
 
     /// Como volta para a config.
+    // `#[allow(dead_code)]`: usado ao gravar a escolha, proximo commit.
+    #[allow(dead_code)]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Light => "light",

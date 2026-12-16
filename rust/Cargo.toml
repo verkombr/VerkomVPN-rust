@@ -30,5 +30,6 @@ iced = { version = "0.14", features = ["smol"] }
 # servico em uma thread propria (zbus/tokio internos), sem tocar na UI.
 ksni = { version = "0.3", features = ["blocking"] }
 secret-service = { version = "6", features = ["crypto-rust"] }
-ureq = { version = "3", default-features = false, features = ["rustls"] }
-nix = { version = "0.32", features = ["process", "term", "signal", "fs", "ioctl"] }
+# ureq (regra 9) volta no commit das atualizacoes — so' entra quando
+# alguem o usa (lint cargo::unused_workspace_dependencies).
+nix = { version = "0.32", features = ["process", "term", "signal", "fs", "ioctl", "user"] }

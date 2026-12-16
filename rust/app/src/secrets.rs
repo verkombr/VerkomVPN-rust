@@ -51,6 +51,8 @@ fn available() -> bool {
 }
 
 /// Chaveiro disponivel para o app (tooltip do "Salvar senha").
+// `#[allow(dead_code)]`: usado pela tela, proximo commit.
+#[allow(dead_code)]
 pub fn keyring_available() -> bool {
     available()
 }
@@ -110,6 +112,8 @@ impl Passwords {
     }
 
     /// Apaga a senha da conexao (so o esquema atual).
+    // `#[allow(dead_code)]`: usado ao excluir um perfil, proximo commit.
+    #[allow(dead_code)]
     pub fn clear(&self, profile: &str) {
         if !available() {
             return;
@@ -145,7 +149,7 @@ fn delete_items(ss: &SecretService<'_>, attrs: &HashMap<String, String>) {
         Ok(f) => f,
         Err(_) => return,
     };
-    for item in found.unlocked.into_iter().chain(found.locked.into_iter()) {
+    for item in found.unlocked.into_iter().chain(found.locked) {
         let _ = item.delete();
     }
 }

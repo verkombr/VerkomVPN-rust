@@ -13,8 +13,10 @@ mod autostart;
 mod backend;
 mod loop_;
 mod secrets;
+mod single_instance;
 mod state;
 mod theme;
+mod tray;
 
 use iced::widget::{column, container, scrollable, space, text, text_input};
 use iced::window;
@@ -45,11 +47,16 @@ fn main() -> iced::Result {
 }
 
 /// Estado inicial + o modo do sistema (a opcao "Sistema" parte do real).
+/// Tambem garante a instancia unica (segunda chamada sai na hora) e
+/// sobe a bandeja — se o D-Bus nao aceitar, `tray` fica `None` e o app
+/// segue sem ela (nao ha como "Mostrar" a janela: sem bandeja, fechar a
+/// janela encerra, como o `exit_on_close_request`).
 fn boot() -> (AppState, Task<Message>) {
-    (
-        AppState::new(),
-        iced::system::theme().map(Message::SystemTheme),
-    )
+    let mut state = AppState::new();
+    single_instance::acquire(state.loop_.clone());
+    state.tray = tray::spawn(state.loop_.clone()).ok();
+    state.sync_tray();
+    (state, iced::system::theme().map(Message::SystemTheme))
 }
 
 /// Ciclo: fila/timers da sessao e, em seguida, as mensagens da janela.
@@ -60,9 +67,20 @@ fn update(state: &mut AppState, message: Message) -> Task<Message> {
         _ => None,
     };
     state.pump_once(message);
+    state.sync_tray();
     if let Some(id) = hide_on_close {
-        // a bandeja "Mostrar" traz a janela de volta
+        // fechar = esconder na bandeja; mas se "Sair" veio no mesmo
+        // ciclo, o runtime encerra de vez
+        if state.quitting {
+            return iced::exit();
+        }
         return window::set_mode(id, window::Mode::Hidden);
+    }
+    if state.quitting {
+        // "Sair" da bandeja: encerra a janela e o app (runtime::exit
+        // funciona mesmo com a janela escondida / sem id)
+        state.quitting = false;
+        return iced::exit();
     }
     if state.pending_show {
         state.pending_show = false;

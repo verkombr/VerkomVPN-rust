@@ -17,6 +17,9 @@ use crate::backend::{self, Pty};
 use crate::loop_::Loop as UiLoop;
 use crate::secrets::Passwords;
 
+/// Resposta de aceito/recusou a uma pergunta de certificado.
+pub type CertAnswer = Box<dyn FnOnce(bool) + Send>;
+
 /// Pergunta pendente de certificado alterado (o app mostra o dialogo e
 /// responde pela closure, que a sessao usa para decidir).
 #[derive(Clone)]
@@ -26,11 +29,15 @@ pub struct CertPrompt {
     pub new: String,
     /// Responde uma unica vez (`None` depois); `Arc` para o `Message`
     /// ser `Clone` (exigencia do iced).
-    pub answer: Arc<Mutex<Option<Box<dyn FnOnce(bool) + Send>>>>,
+    // `#[allow(dead_code)]`: a tela do dialogo chega no proximo commit.
+    #[allow(dead_code)]
+    pub answer: Arc<Mutex<Option<CertAnswer>>>,
 }
 
 impl CertPrompt {
     /// Entrega a resposta (aceitar/recusar) a quem fez a pergunta.
+    // `#[allow(dead_code)]`: chamada pela tela quando o dialogo existir.
+    #[allow(dead_code)]
     pub fn respond(&self, accept: bool) {
         if let Some(f) = self.answer.lock().unwrap().take() {
             f(accept);
@@ -76,6 +83,8 @@ pub enum Message {
     /// Bandeja "Mostrar": trazer a janela de volta.
     TrayShow,
     /// Bandeja "Conectar na última": ultima conexao da config.
+    // `#[allow(dead_code)]`: o item do menu ja' cobre; chega na tela.
+    #[allow(dead_code)]
     TrayConnectLast,
     /// Bandeja "Conectar em" <cliente>.
     TrayConnect(String),
@@ -139,13 +148,7 @@ impl session::Ui for UiBridge {
             .post_message(Message::Notify(title.to_string(), body.to_string()));
     }
 
-    fn confirm_cert(
-        &self,
-        key: &str,
-        old: &str,
-        new: &str,
-        on_answer: Box<dyn FnOnce(bool) + Send>,
-    ) {
+    fn confirm_cert(&self, key: &str, old: &str, new: &str, on_answer: CertAnswer) {
         self.loop_.post_message(Message::ConfirmCert(CertPrompt {
             key: key.to_string(),
             old: old.to_string(),
@@ -206,6 +209,10 @@ pub struct AppState {
     pub engine_available: fn(&str) -> bool,
     /// Id da janela iced (chega em `Message::WindowOpened`).
     pub window: Option<iced::window::Id>,
+    /// Bandeja (ksni); `None` em teste ou quando o D-Bus nao aceitou.
+    pub tray: Option<crate::tray::Tray>,
+    /// Sair foi pedido: o `update` do main encerra o runtime iced.
+    pub quitting: bool,
     /// `--hidden`: a bandeja mostra a janela quando o usuario pedir.
     pub pending_show: bool,
     /// Preferencia de tema da config (`theme`: light/dark/system).
@@ -243,6 +250,8 @@ impl AppState {
             pending_notify: None,
             engine_available: backend::engine_installed,
             window: None,
+            tray: None,
+            quitting: false,
             pending_show: false,
             system_mode: iced::theme::Mode::default(),
         }
@@ -268,6 +277,8 @@ impl AppState {
             // teste: o motor "esta' instalado" (o probe falha antes do pty)
             engine_available: |_| true,
             window: None,
+            tray: None,
+            quitting: false,
             pending_show: false,
             system_mode: iced::theme::Mode::default(),
         }
@@ -363,11 +374,9 @@ impl AppState {
             p["persistent"] = serde_json::Value::Bool(persistent);
         }
         self.config.data["last"] = serde_json::Value::String(name.to_string());
-        if remember {
-            if !self.pwds.set(name, pw) {
-                self.log
-                    .push("Chaveiro indisponível: a senha não foi guardada.".into());
-            }
+        if remember && !self.pwds.set(name, pw) {
+            self.log
+                .push("Chaveiro indisponível: a senha não foi guardada.".into());
         }
         self.config.save().map_err(|e| e.to_string())?;
 
@@ -402,6 +411,8 @@ impl AppState {
     }
 
     /// Envia o token digitado na caixa "Insira o token".
+    // `#[allow(dead_code)]`: chamado pelo botao da caixa, proximo commit.
+    #[allow(dead_code)]
     pub fn send_token(&mut self, code: &str) {
         if let Some(s) = self.token.clone() {
             self.token = None;
@@ -411,6 +422,8 @@ impl AppState {
     }
 
     /// "Cancelar" no token: encerra a conexao na hora (regra 4).
+    // `#[allow(dead_code)]`: chamado pelo botao da caixa, proximo commit.
+    #[allow(dead_code)]
     pub fn cancel_token(&mut self) {
         self.token = None;
         if let Some(s) = self.session.clone() {
@@ -419,6 +432,8 @@ impl AppState {
     }
 
     /// Responde a pergunta de certificado alterado (regra 3).
+    // `#[allow(dead_code)]`: chamado pelo dialogo, proximo commit.
+    #[allow(dead_code)]
     pub fn answer_cert(&mut self, accept: bool) {
         if let Some(p) = self.cert.clone() {
             self.cert = None;
@@ -451,26 +466,37 @@ impl AppState {
         }
     }
 
-    /// Sair de verdade: encerra a sessao; a janela e fechada no `update`
-    /// (`window::close` la, porque precisa do id da janela).
+    /// Publica o snapshot da bandeja (so' quando algo mudou — o `sync`
+    /// compara antes de pedir update ao ksni).
+    pub fn sync_tray(&self) {
+        if let Some(t) = &self.tray {
+            t.sync(crate::tray::snapshot(self));
+        }
+    }
+
+    /// Sair de verdade: encerra a sessao, derruba o servico da bandeja e
+    /// o `update` do main encerra o runtime iced (`quitting`).
     pub fn teardown(&mut self) {
         if let Some(s) = self.session.clone() {
             s.stop("Encerrado.");
+        }
+        if let Some(t) = self.tray.take() {
+            t.handle.shutdown().wait();
         }
         self.session = None;
         self.token = None;
         self.cert = None;
         self.status = "Encerrado.".into();
+        self.quitting = true;
     }
 
     /// Bandeja "Conectar na última" / "Conectar em <cliente>":
-    /// usa o usuario do perfil e a senha guardada no chaveiro; sem senha
-    /// guardada, abre a janela para o usuario informar (mesmo fluxo do
-    /// Python: nao existe conexao sem senha).
+    /// mesmo fluxo do Python (`_connect_profile`): com sessao ativa ou nome
+    /// desconhecido, **retorna em silencio**; sem senha guardada no
+    /// chaveiro, abre a janela com a mensagem pedindo para informar; com
+    /// senha, conecta direto usando o usuario do perfil.
     pub fn tray_connect(&mut self, name: Option<&str>) {
         if self.session.is_some() {
-            self.status = "Já existe uma conexão em andamento.".into();
-            self.pending_show = true;
             return;
         }
         let Some(name) = name.map(str::to_string).or_else(|| self.last_profile()) else {
@@ -478,12 +504,11 @@ impl AppState {
             return;
         };
         let Some(profile) = self.config.profiles().get(&name).cloned() else {
-            self.status = "Selecione um cliente.".into();
             return;
         };
         let user = profile.get("user").and_then(|v| v.as_str()).unwrap_or("");
         let Some(pw) = self.pwds.get(&name, user) else {
-            self.status = format!("Informe a senha de {name}.");
+            self.status = format!("{name}: informe a senha e clique em Conectar.");
             self.pending_show = true;
             return;
         };
@@ -659,19 +684,38 @@ mod tests {
         let mut st = state_in(tmp.path());
         st.config.data["last"] = json!("Cliente Exemplo");
         st.apply(Message::TrayConnectLast);
-        assert_eq!(st.status, "Informe a senha de Cliente Exemplo.");
+        assert_eq!(
+            st.status,
+            "Cliente Exemplo: informe a senha e clique em Conectar."
+        );
         assert!(st.pending_show);
         assert!(st.session.is_none());
     }
 
-    /// "Conectar em <cliente>" com perfil inexistente: avisa, nao conecta.
+    /// "Conectar em <cliente>" com perfil inexistente: silencia (Python:
+    /// `name not in self._profiles(): return`), status nao muda.
     #[test]
     fn tray_connect_unknown_profile() {
         let tmp = tempfile::tempdir().unwrap();
         let mut st = state_in(tmp.path());
+        let antes = st.status.clone();
         st.apply(Message::TrayConnect("Inexistente".into()));
-        assert_eq!(st.status, "Selecione um cliente.");
+        assert_eq!(st.status, antes);
         assert!(st.session.is_none());
+    }
+
+    /// Sessao ativa: a bandeja ignora o pedido sem tocar no status
+    /// (Python: `if self.sess is not None: return`).
+    #[test]
+    fn tray_connect_ignored_while_session_active() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        st.config.data["last"] = json!("Cliente Exemplo");
+        st.session = Some(session_test::dummy_session());
+        let antes = st.status.clone();
+        st.apply(Message::TrayConnectLast);
+        assert_eq!(st.status, antes);
+        assert!(st.session.is_some());
     }
 
     /// Janela: eventos abertos/tema do sistema atualizam o estado.

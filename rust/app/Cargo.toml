@@ -11,7 +11,7 @@ serde_json.workspace = true
 iced.workspace = true
 ksni.workspace = true
 secret-service.workspace = true
-ureq = { workspace = true }
+# ureq volta no commit das atualizacoes (regra 9); por ora nada o usa.
 nix.workspace = true
 
 [dev-dependencies]
