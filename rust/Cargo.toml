@@ -19,11 +19,16 @@ rustls-pki-types = "1"
 rustc_version = "0.4"
 tempfile = "3"
 # app (fase 2)
-# `smol` (MIT) e' o backend minimo de runtime do iced: sem ele o backend
-# padrao e' "null" e assinaturas (tick, canais) nunca despertam a janela.
-iced = { version = "0.13", features = ["smol"] }
-ksni = "0.3"
+# iced 0.14 (MIT): em 0.13 nao da' para esconder a janela no pedido de
+# fechar (CloseRequested e' ignorado com exit_on_close_request=false); na
+# 0.14 `window::events()` entrega `CloseRequested` e `window::set_mode`
+# deixa esconder/mostrar — necessario para "fechar -> minimizar na bandeja".
+# `smol` (MIT) e' o runtime do executor; sem ele o backend "null" nao
+# desperta a janela.
+iced = { version = "0.14", features = ["smol"] }
+# ksni (Unlicense): bandeja via StatusNotifierItem; API blocking roda o
+# servico em uma thread propria (zbus/tokio internos), sem tocar na UI.
+ksni = { version = "0.3", features = ["blocking"] }
 secret-service = { version = "6", features = ["crypto-rust"] }
-directories = "6"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 nix = { version = "0.32", features = ["process", "term", "signal", "fs", "ioctl"] }

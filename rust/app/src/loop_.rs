@@ -23,6 +23,9 @@ pub struct Loop {
     pending: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
     timers: Mutex<BTreeMap<u64, Timer>>,
     next_id: AtomicU64,
+    /// Mensagens da interface postadas por outras threads (a sessao fala
+    /// com a janela por aqui: log, status, token, certificado…).
+    inbox: Mutex<VecDeque<crate::state::Message>>,
 }
 
 impl Loop {
@@ -31,13 +34,14 @@ impl Loop {
             pending: Mutex::new(VecDeque::new()),
             timers: Mutex::new(BTreeMap::new()),
             next_id: AtomicU64::new(1),
+            inbox: Mutex::new(VecDeque::new()),
         })
     }
 
     /// Assinatura do iced: um tick a cada `TICK` vira `Message::Wake`.
-    pub fn tick_subscription(&self) -> iced::Subscription<crate::Message> {
+    pub fn tick_subscription(&self) -> iced::Subscription<crate::state::Message> {
         let _ = self; // a assinatura e' estavel: o mesmo hash em toda chamada
-        iced::time::every(TICK).map(|_| crate::Message::Wake)
+        iced::time::every(TICK).map(|_| crate::state::Message::Wake)
     }
 
     /// Roda a fila de eventos postados por outras threads (thread principal).
@@ -46,6 +50,16 @@ impl Loop {
         while let Some(f) = q.pop_front() {
             f();
         }
+    }
+
+    /// Enfileira uma mensagem da interface (de qualquer thread).
+    pub fn post_message(&self, m: crate::state::Message) {
+        self.inbox.lock().unwrap().push_back(m);
+    }
+
+    /// Tira todas as mensagens da caixa de entrada (thread principal).
+    pub fn next_messages(&self) -> VecDeque<crate::state::Message> {
+        self.inbox.lock().unwrap().split_off(0)
     }
 
     /// Dispara os timers vencidos (thread principal).
@@ -148,6 +162,21 @@ mod tests {
         }
         l.drain();
         assert_eq!(*order.lock().unwrap(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn inbox_carries_messages_in_order() {
+        let l = Loop::new();
+        l.post_message(crate::state::Message::Status("a".into()));
+        l.post_message(crate::state::Message::Status("b".into()));
+        let q = l.next_messages();
+        match (&q[0], &q[1]) {
+            (crate::state::Message::Status(a), crate::state::Message::Status(b)) => {
+                assert_eq!((a.as_str(), b.as_str()), ("a", "b"));
+            }
+            _ => panic!("mensagens erradas"),
+        }
+        assert!(l.next_messages().is_empty());
     }
 
     #[test]

@@ -27,7 +27,7 @@ pub const STOP_WATCHDOG: u64 = 15;
 pub trait Ui: Send + Sync {
     fn log(&self, text: &str);
     fn status(&self, text: &str);
-    fn ask_token(&self, session: &Session);
+    fn ask_token(&self, session: Arc<Session>);
     fn close_token(&self);
     fn notify(&self, title: &str, body: &str);
     fn confirm_cert(
@@ -37,8 +37,8 @@ pub trait Ui: Send + Sync {
         new: &str,
         on_answer: Box<dyn FnOnce(bool) + Send>,
     );
-    fn changed(&self, session: &Session);
-    fn finished(&self, session: &Session, msg: &str);
+    fn changed(&self, session: Arc<Session>);
+    fn finished(&self, session: Arc<Session>, msg: &str);
 }
 
 /// Handle do processo do cliente VPN (OpenConnect/openfortivpn).
@@ -377,7 +377,7 @@ impl Session {
                 self.inner.lock().unwrap().handle = Some(Arc::from(handle));
                 self.ui
                     .status(&format!("Autenticando — {name} (link {})…", idx + 1));
-                self.ui.changed(self);
+                self.ui.changed(self.clone());
             }
             Err(e) => {
                 self.stop(&format!("Falha ao iniciar {label2}: {e}"));
@@ -426,7 +426,7 @@ impl Session {
                 self.ui.log(&buf);
                 self.inner.lock().unwrap().buf.clear();
                 if !self.inner.lock().unwrap().stopping {
-                    self.ui.ask_token(self);
+                    self.ui.ask_token(self.clone());
                 }
             }
             Some(Prompt::Password) => {
@@ -464,7 +464,7 @@ impl Session {
         }
     }
 
-    fn line(&self, line: &str) {
+    fn line(self: &Arc<Session>, line: &str) {
         self.ui.log(line);
         let low = line.to_lowercase();
         let mut st = self.inner.lock().unwrap();
@@ -486,7 +486,7 @@ impl Session {
             ));
             self.ui
                 .notify("VPN conectada", &format!("{name} pelo link {}", idx + 1));
-            self.ui.changed(self);
+            self.ui.changed(self.clone());
         } else if prompts::is_auth_failure(line) {
             st.auth_failed = true;
         } else if low.contains("error") && !st.connected && !st.stopping {
@@ -536,7 +536,7 @@ impl Session {
             let mut st = self.inner.lock().unwrap();
             st.connected = false;
         }
-        self.ui.changed(self);
+        self.ui.changed(self.clone());
         let decision = crate::failover::decide_after_exit(
             was_up,
             persistent,
@@ -645,7 +645,7 @@ impl Session {
         let s = self.clone();
         self.loop_
             .call_later(STOP_WATCHDOG, Box::new(move || s.watchdog()));
-        self.ui.changed(self);
+        self.ui.changed(self.clone());
     }
 
     fn force_stop(&self) {
@@ -657,7 +657,7 @@ impl Session {
         }
     }
 
-    fn watchdog(&self) {
+    fn watchdog(self: &Arc<Session>) {
         if !self.inner.lock().unwrap().done {
             self.ui
                 .log("O cliente VPN não confirmou o encerramento a tempo.");
@@ -668,7 +668,7 @@ impl Session {
         }
     }
 
-    fn finish(&self, msg: &str) {
+    fn finish(self: &Arc<Session>, msg: &str) {
         let mut st = self.inner.lock().unwrap();
         if st.done {
             return;
@@ -676,7 +676,7 @@ impl Session {
         st.done = true;
         st.connected = false;
         drop(st);
-        self.ui.finished(self, msg);
+        self.ui.finished(self.clone(), msg);
     }
 }
 
@@ -835,7 +835,7 @@ mod tests {
         fn status(&self, text: &str) {
             self.statuses.lock().unwrap().push(text.to_string());
         }
-        fn ask_token(&self, _session: &Session) {
+        fn ask_token(&self, _session: Arc<Session>) {
             self.token_asks.fetch_add(1, Ordering::SeqCst);
             self.token_open.store(true, Ordering::SeqCst);
         }
@@ -853,8 +853,8 @@ mod tests {
             *self.cert_asked.lock().unwrap() = Some(key.to_string());
             on_answer(self.cert_answer.load(Ordering::SeqCst));
         }
-        fn changed(&self, _session: &Session) {}
-        fn finished(&self, _session: &Session, msg: &str) {
+        fn changed(&self, _session: Arc<Session>) {}
+        fn finished(&self, _session: Arc<Session>, msg: &str) {
             *self.finished_msg.lock().unwrap() = Some(msg.to_string());
         }
     }

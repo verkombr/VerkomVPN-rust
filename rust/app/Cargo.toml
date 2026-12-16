@@ -11,6 +11,8 @@ serde_json.workspace = true
 iced.workspace = true
 ksni.workspace = true
 secret-service.workspace = true
-directories.workspace = true
 ureq = { workspace = true }
 nix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
