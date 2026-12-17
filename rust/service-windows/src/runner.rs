@@ -55,6 +55,7 @@ mod imp {
     use windows::core::{HSTRING, PSTR, PWSTR};
     use windows::Win32::Foundation::{CloseHandle, HANDLE, TRUE};
     use windows::Win32::Globalization::{GetACP, WideCharToMultiByte};
+    use windows::Win32::Security::SECURITY_ATTRIBUTES;
     use windows::Win32::System::Pipes::CreatePipe;
     use windows::Win32::System::Threading::{
         CreateProcessW, GetExitCodeProcess, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE,
@@ -100,11 +101,20 @@ mod imp {
         out
     }
 
-    /// Um par de pipes (Python: `subprocess.PIPE`).
+    /// Um par de pipes (Python: `subprocess.PIPE`). Com
+    /// `bInheritHandle` nas duas pontas, como o `subprocess` do CPython
+    /// (`_winapi.CreatePipe(None, True)`): sem isso, o `CreateProcessW`
+    /// (`bInheritHandles=TRUE`) nao entrega as pontas ao filho e o
+    /// stdin/stdout dele ficam invalidos.
     fn pipe_pair() -> io::Result<(HANDLE, HANDLE)> {
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: TRUE,
+        };
         let mut r = HANDLE::default();
         let mut w = HANDLE::default();
-        unsafe { CreatePipe(&mut r, &mut w, None, 0) }
+        unsafe { CreatePipe(&mut r, &mut w, Some(&sa), 0) }
             .map_err(|e| io::Error::other(e.to_string()))?;
         Ok((r, w))
     }
