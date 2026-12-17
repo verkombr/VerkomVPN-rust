@@ -1,0 +1,258 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # Release (.deb, instalador, SignPath) e o item 5 do RUST-PORT.md §7:
+  # entra quando o Rust substituir o Python no repositório verkombr/VerkomVPN.
+
+# O formato de objetos do Git pode ser SHA-1 (40) ou SHA-256 (64). Em vez do
+# actions/checkout, o código é baixado com git direto, detectando o formato
+# pelo tamanho do ID do commit (mesmo bloco do ci.yml do repositório Python).
+env:
+  CHECKOUT: |
+    fmt=sha1; [ ${#GITHUB_SHA} -eq 64 ] && fmt=sha256
+    echo "Formato do repositorio: $fmt"
+    git init -q --object-format="$fmt" .
+    git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+    auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+    git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q --depth 1 origin "$GITHUB_SHA"
+    git checkout -q FETCH_HEAD
+    git log -1 --format='Commit %H - %s'
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Baixar o codigo
+        env:
+          TOKEN: ${{ github.token }}
+        run: eval "$CHECKOUT"
+      # o app usa iced/gtk4 no Linux: as bibliotecas de desenvolvimento sao
+      # exigidas pelo pkg-config ja na compilacao (clippy/test)
+      - name: GTK 4 (compilar o app)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            pkg-config libgtk-4-dev libglib2.0-dev libcairo2-dev libpango1.0-dev >/dev/null
+      - name: Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Formatacao
+        working-directory: rust
+        run: cargo fmt --all --check
+      - name: Clippy
+        working-directory: rust
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Testes
+        working-directory: rust
+        run: cargo test --workspace
+
+  windows:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Baixar o codigo
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: eval "$CHECKOUT"
+      # o produto final e MSVC; o target gnu serve apenas como checagem
+      # cruzada local
+      - name: Rust (stable, MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          target: x86_64-pc-windows-msvc
+      - name: Python (teste de ponta a ponta)
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Dependencias Python (e2e)
+        # pywin32: pipe do teste; cryptography: certificado do FortiGate falso
+        run: python -m pip install --upgrade pip pywin32 cryptography
+      # so e usado se o instalador oficial do OpenConnect estiver indisponivel
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: UCRT64
+          update: false
+      - name: Build release (servico e app, MSVC)
+        working-directory: rust
+        run: cargo build --release --target x86_64-pc-windows-msvc -p verkomvpn-service -p verkomvpn-app
+      - name: Montar a pasta de instalacao
+        run: |
+          $stage = "build\windows\stage"
+          New-Item -ItemType Directory -Force "$stage\service", "$stage\openconnect" | Out-Null
+          Copy-Item "rust\target\x86_64-pc-windows-msvc\release\VerkomVPN-Service.exe" "$stage\service\"
+          # nome do app do produto; o renomear oficial e do instalador (item 5)
+          Copy-Item "rust\target\x86_64-pc-windows-msvc\release\verkomvpn-app.exe" "$stage\VerkomVPN.exe"
+      - name: OpenConnect (instalador oficial, ultima Release, MSYS2) + Wintun
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $build = "build\windows"
+          $oc = "build\windows\stage\openconnect"
+          New-Item -ItemType Directory -Force $build | Out-Null
+          # 1) instalador oficial gerado pelo CI do projeto OpenConnect
+          $got = $false
+          try {
+            $inst = Join-Path $build "openconnect-installer.exe"
+            Invoke-WebRequest "https://gitlab.com/openconnect/openconnect/-/jobs/artifacts/master/raw/openconnect-installer-MinGW64-GnuTLS.exe?job=MinGW64/GnuTLS" -OutFile $inst
+            Write-Host ("instalador oficial do OpenConnect, sha256: " + (Get-FileHash $inst).Hash)
+            $sevenZip = @("$env:ProgramFiles\7-Zip\7z.exe", "${env:ProgramFiles(x86)}\7-Zip\7z.exe") |
+                Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $sevenZip) { throw "7-Zip nao encontrado" }
+            $x = Join-Path $build "openconnect-extract"
+            & $sevenZip x -y "-o$x" $inst | Out-Null
+            $exe = Get-ChildItem $x -Recurse -Filter "openconnect.exe" | Select-Object -First 1
+            if (-not $exe) { throw "openconnect.exe nao encontrado no instalador oficial" }
+            Get-ChildItem $exe.DirectoryName -File |
+                Where-Object { $_.Extension -in ".exe", ".dll", ".js" -and $_.Name -notlike "uninst*" } |
+                Copy-Item -Destination $oc
+            $got = $true
+          } catch {
+            Write-Host "instalador oficial indisponivel ($_)"
+          }
+          # 2) ultima Release do VerkomVPN, conferida contra o SHA256SUMS
+          if (-not $got) {
+            try {
+              $prev = Join-Path $build "previous-release"
+              New-Item -ItemType Directory -Force $prev | Out-Null
+              gh release download --repo verkombr/VerkomVPN -p "VerkomVPN-Setup-latest.exe" -p "SHA256SUMS" -D $prev --clobber
+              if ($LASTEXITCODE -ne 0) { throw "download da ultima Release falhou" }
+              $sum = (Get-FileHash "$prev\VerkomVPN-Setup-latest.exe" -Algorithm SHA256).Hash.ToLower()
+              $line = Get-Content "$prev\SHA256SUMS" | Where-Object { $_ -match "VerkomVPN-Setup-latest\.exe$" }
+              if (-not $line -or ($line -split "\s+")[0].ToLower() -ne $sum) { throw "SHA-256 do instalador anterior nao confere" }
+              # instala em silencio numa pasta temporaria (a maquina do CI e
+              # descartavel), copia a pasta do OpenConnect e desinstala
+              $x = Join-Path $build "previous-install"
+              # WaitForExit (e nao -Wait): -Wait esperaria tambem o app que o instalador abre no fim
+              $p = Start-Process "$prev\VerkomVPN-Setup-latest.exe" -PassThru -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOICONS", "/DIR=`"$x`""
+              if (-not $p.WaitForExit(300000)) { throw "instalador anterior nao terminou em 5 minutos" }
+              Start-Sleep -Seconds 2
+              & "$env:SystemRoot\System32\taskkill.exe" /IM VerkomVPN.exe /F 2>$null | Out-Null
+              if ($p.ExitCode -ne 0) { throw "instalador anterior saiu com codigo $($p.ExitCode)" }
+              $src = Join-Path $x "openconnect"
+              if (-not (Test-Path "$src\openconnect.exe")) { throw "openconnect.exe nao esta no instalador anterior" }
+              Copy-Item "$src\*" $oc -Recurse -Force
+              # desinstala (o desinstalador se copia e volta na hora: espera o servico sumir)
+              if (Test-Path "$x\unins000.exe") {
+                Start-Process "$x\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" | Out-Null
+              }
+              for ($i = 0; $i -lt 60 -and ((Get-Service VerkomVPN -ErrorAction SilentlyContinue) -or (Test-Path "$x\unins000.exe")); $i++) {
+                Start-Sleep -Seconds 1
+              }
+              if (Get-Service VerkomVPN -ErrorAction SilentlyContinue) { throw "servico do instalador anterior nao foi removido" }
+              Write-Host "::warning::OpenConnect reaproveitado da ultima Release do VerkomVPN (fonte oficial indisponivel)"
+              $got = $true
+            } catch {
+              Write-Host "ultima Release indisponivel ($_); tentando o MSYS2"
+            }
+          }
+          # 3) MSYS2 (UCRT64 e, se nao houver, MINGW64)
+          if (-not $got) {
+            $env:CHERE_INVOKING = "1"
+            & "$MSYS2_ROOT\usr\bin\bash.exe" -l "packaging\windows\collect-openconnect.sh" $oc
+            if ($LASTEXITCODE -ne 0) { throw "coleta do OpenConnect pelo MSYS2 falhou" }
+          }
+          Get-ChildItem $oc | Format-Table Name, Length
+          if (-not (Test-Path "$oc\vpnc-script-win.js")) {
+            Write-Host "vpnc-script-win.js nao veio no pacote; baixando do projeto oficial"
+            Invoke-WebRequest "https://gitlab.com/openconnect/vpnc-scripts/-/raw/master/vpnc-script-win.js" -OutFile "$oc\vpnc-script-win.js"
+          }
+          Write-Host ("vpnc-script-win.js sha256: " + (Get-FileHash "$oc\vpnc-script-win.js").Hash)
+          # Wintun: DLL assinada oficial, conferida pelo hash publicado em wintun.net
+          $wtZip = Join-Path $build "wintun.zip"
+          Invoke-WebRequest "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $wtZip
+          $hash = (Get-FileHash $wtZip -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51") {
+            throw "hash do Wintun nao confere: $hash"
+          }
+          Expand-Archive $wtZip -DestinationPath "$build\wintun"
+          Copy-Item "$build\wintun\wintun\bin\amd64\wintun.dll" $oc
+          # o OpenConnect precisa rodar sem o MSYS2 (so com as DLLs copiadas)
+          & "$oc\openconnect.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "openconnect.exe --version falhou (DLLs incompletas?)" }
+      - name: Autoteste do servico
+        run: |
+          & "build\windows\stage\service\VerkomVPN-Service.exe" --selftest
+          if ($LASTEXITCODE -ne 0) { throw "autoteste do servico falhou (codigo $LASTEXITCODE)" }
+      # O servico Rust e so' pipe (RUST-PORT 3.3): nao ha variante conpty
+      - name: Teste de ponta a ponta do servico instalado
+        run: |
+          $svc = "build\windows\stage\service\VerkomVPN-Service.exe"
+          try {
+            & $svc --install
+            if ($LASTEXITCODE -ne 0) { throw "instalacao do servico falhou" }
+            python "packaging\windows\e2e_service.py" "pipe"
+            if ($LASTEXITCODE -ne 0) { throw "e2e_service.py falhou" }
+          } finally {
+            # desinstala SEMPRE (tambem em caso de falha) e mostra o log
+            & $svc --uninstall | Out-Null
+            $log = Join-Path $env:ProgramData "VerkomVPN\service.log"
+            if (Test-Path $log) {
+              Write-Host "===== service.log ====="
+              Get-Content $log
+            }
+          }
+
+  # Capturas da janela nos dois temas — RUST-PORT.md §7, item 4: entram quando
+  # a interface estiver completa. Os jobs ja estao prontos; falta ligar o
+  # app com a flag de capturas do Rust (equivalente do --screenshots do Python)
+  # e enviar com actions/upload-artifact@v6.
+  captures-linux:
+    if: false
+    needs: linux
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Baixar o codigo
+        env:
+          TOKEN: ${{ github.token }}
+        run: eval "$CHECKOUT"
+      - name: Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+      - name: GTK 4 e tela virtual
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends pkg-config libgtk-4-dev \
+            xvfb xauth fonts-dejavu-core fonts-cantarell adwaita-icon-theme >/dev/null
+      # TODO(3f):
+      #   timeout 120 xvfb-run -a -s "-screen 0 1280x1024x24" \
+      #     cargo run -p verkomvpn-app -- --screenshots "$GITHUB_WORKSPACE/shots"
+      #   e depois: actions/upload-artifact@v6  (name: screenshots-rust-linux)
+
+  captures-windows:
+    if: false
+    needs: windows
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Baixar o codigo
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: eval "$CHECKOUT"
+      - name: Rust (stable, MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          target: x86_64-pc-windows-msvc
+      # TODO(3f): build --release do app e, com a interface pronta:
+      #   $env:VERKOMVPN_SCREENSHOTS = "dist\screenshots"
+      #   & "build\windows\stage\VerkomVPN.exe" --screenshots-equivalente-rust
+      #   e depois: actions/upload-artifact@v6  (name: screenshots-rust-windows)
