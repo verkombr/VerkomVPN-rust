@@ -137,6 +137,10 @@ pub fn build_command(
     }
 }
 
+/// Callbacks do reader (qualquer thread; a interface reposiciona).
+type OutputFn = Box<dyn Fn(&str) + Send + 'static>;
+type ExitFn = Box<dyn Fn(i64) + Send + 'static>;
+
 /// O processo do cliente VPN + o lado master do pty (o handle dona do fd).
 struct Proc {
     /// master do pty; `None` depois que o `Drop` o fecha.
@@ -192,6 +196,20 @@ impl verkomvpn_core::session::TunnelHandle for Proc {
 #[derive(Default)]
 pub struct Pty;
 
+impl Pty {
+    /// Mesmo caminho do `start`, mas roda um comando já pronto (teste/e2e:
+    /// um cliente VPN falso), pulando `build_command` (helper/sudo).
+    #[cfg(test)]
+    pub fn start_cmd(
+        &self,
+        cmd: Vec<String>,
+        on_output: impl Fn(&str) + Send + 'static,
+        on_exit: impl Fn(i64) + Send + 'static,
+    ) -> io::Result<Box<dyn verkomvpn_core::session::TunnelHandle>> {
+        open_tunnel(&cmd, Box::new(on_output), Box::new(on_exit))
+    }
+}
+
 impl verkomvpn_core::session::Backend for Pty {
     #[allow(clippy::too_many_arguments)]
     fn start(
@@ -206,57 +224,77 @@ impl verkomvpn_core::session::Backend for Pty {
     ) -> io::Result<Box<dyn verkomvpn_core::session::TunnelHandle>> {
         let cert_pin = cert_pin.unwrap_or(cert_sha256);
         let cmd = build_command(engine, host, port, user, cert_sha256, cert_pin);
-        let pty = openpty(None, None).map_err(|e| io::Error::other(e.to_string()))?;
-        // ECHO desligado: a senha nao volta para o log
-        let mut t = tcgetattr(&pty.slave).map_err(|e| io::Error::other(e.to_string()))?;
-        t.local_flags.remove(LocalFlags::ECHO);
-        tcsetattr(&pty.slave, SetArg::TCSANOW, &t).map_err(|e| io::Error::other(e.to_string()))?;
-        let slave = pty.slave.as_raw_fd();
-
-        let child = unsafe {
-            // `pre_exec` roda no filho antes do exec: nova sessao com o pty
-            // como terminal de controle (mesmo com o processo rodando root).
-            // `OwnedFd::from_raw_fd` + `forget`: o filho herda os fds 0/1/2,
-            // que nao podem ser fechados por aqui.
-            Command::new(&cmd[0])
-                .args(&cmd[1..])
-                .stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .pre_exec(move || {
-                    let _ = nix::unistd::setsid();
-                    let slave_owned = OwnedFd::from_raw_fd(slave);
-                    for target in 0..=2 {
-                        let mut dst = OwnedFd::from_raw_fd(target);
-                        let _ = nix::unistd::dup2(slave_owned.as_fd(), &mut dst);
-                        std::mem::forget(dst);
-                    }
-                    std::mem::forget(slave_owned);
-                    let _ = tiocsctty(0);
-                    Ok(())
-                })
-                .spawn()?
-        };
-
-        let master = pty.master.as_raw_fd();
-        drop(pty); // fecha o slave (o filho tem o proprio); o master fica no handle
-        let closed = Arc::new(AtomicBool::new(false));
-        spawn_reader(master, closed.clone(), child, events);
-        Ok(Box::new(Proc {
-            master: Mutex::new(Some(master)),
-            closed,
-        }))
+        let ev = events.clone();
+        open_tunnel(
+            &cmd,
+            Box::new(move |t| ev.on_output(t)),
+            Box::new(move |c| events.on_exit(c)),
+        )
     }
 }
 
-/// Le o master ate o fim e reporta saida/exit para a sessao (de qualquer
+/// Abre o pty, sobe o comando no slave e devolve o handle (master + closed).
+fn open_tunnel(
+    cmd: &[String],
+    on_output: OutputFn,
+    on_exit: ExitFn,
+) -> io::Result<Box<dyn verkomvpn_core::session::TunnelHandle>> {
+    let pty = openpty(None, None).map_err(|e| io::Error::other(e.to_string()))?;
+    // ECHO desligado: a senha nao volta para o log
+    let mut t = tcgetattr(&pty.slave).map_err(|e| io::Error::other(e.to_string()))?;
+    t.local_flags.remove(LocalFlags::ECHO);
+    tcsetattr(&pty.slave, SetArg::TCSANOW, &t).map_err(|e| io::Error::other(e.to_string()))?;
+    let slave = pty.slave.as_raw_fd();
+
+    let child = unsafe {
+        // `pre_exec` roda no filho antes do exec: nova sessao com o pty
+        // como terminal de controle (mesmo com o processo rodando root).
+        // `OwnedFd::from_raw_fd` + `forget`: o filho herda os fds 0/1/2,
+        // que nao podem ser fechados por aqui.
+        Command::new(&cmd[0])
+            .args(&cmd[1..])
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .pre_exec(move || {
+                let _ = nix::unistd::setsid();
+                let slave_owned = OwnedFd::from_raw_fd(slave);
+                for target in 0..=2 {
+                    let mut dst = OwnedFd::from_raw_fd(target);
+                    let _ = nix::unistd::dup2(slave_owned.as_fd(), &mut dst);
+                    std::mem::forget(dst);
+                }
+                std::mem::forget(slave_owned);
+                let _ = tiocsctty(0);
+                Ok(())
+            })
+            .spawn()?
+    };
+
+    // O handle assume o master: o `OwnedFd` e' "esquecido" (o fd segue
+    // aberto, dono unico = o handle, que o fecha no `Drop`). So' o slave
+    // e' fechado aqui — o filho tem o proprio.
+    let master_owned = pty.master;
+    let master = master_owned.as_raw_fd();
+    std::mem::forget(master_owned);
+    drop(pty.slave); // o filho tem o proprio
+    let closed = Arc::new(AtomicBool::new(false));
+    spawn_reader(master, closed.clone(), child, on_output, on_exit);
+    Ok(Box::new(Proc {
+        master: Mutex::new(Some(master)),
+        closed,
+    }))
+}
+
+/// Le o master ate o fim e reporta saida/exit pelos callbacks (de qualquer
 /// thread; o loop da interface reposiciona). O fd nao e fechado aqui: o
 /// `Drop` do handle e' o unico que fecha, para nao haver dois donos.
 fn spawn_reader(
     master: RawFd,
     closed: Arc<AtomicBool>,
     mut child: Child,
-    events: verkomvpn_core::session::SessionEvents,
+    on_output: OutputFn,
+    on_exit: ExitFn,
 ) {
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
@@ -267,7 +305,7 @@ fn spawn_reader(
                 Ok(0) => break,
                 Ok(n) => {
                     let text = String::from_utf8_lossy(&buf[..n]).into_owned();
-                    events.on_output(&text);
+                    on_output(&text);
                 }
                 Err(_) => break, // EIO quando o processo fecha o pty
             }
@@ -277,7 +315,7 @@ fn spawn_reader(
             Err(_) => 1,
         };
         closed.store(true, Ordering::SeqCst);
-        events.on_exit(code);
+        on_exit(code);
     });
 }
 
@@ -376,5 +414,200 @@ mod tests {
                 "--pppd-accept-remote"
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod e2e {
+    //! E2E do pty com um cliente VPN falso (equivalente do
+    //! `tests/test_stop_flow.py` do Python: mesmo pty, mesmo "pare" por
+    //! Ctrl+C/Ctrl+\; o helper em si permanece em Python, na fase 2).
+
+    use super::*;
+    use std::time::Duration;
+
+    /// Cliente falso: pede a senha, grava a linha lida no arquivo e sai.
+    const FAKE_LOGIN: &str = r#"
+import sys
+sys.stdout.write("Password: "); sys.stdout.flush()
+line = sys.stdin.readline()
+with open(sys.argv[1], "w") as f:
+    f.write(line)
+"#;
+
+    /// Cliente falso: sai de 42 quando recebe SIGINT (Ctrl+C do terminal).
+    const FAKE_CLEAN: &str = r#"
+import signal, sys
+signal.signal(signal.SIGINT, lambda *a: sys.exit(42))
+sys.stdout.write("ready"); sys.stdout.flush()
+sys.stdin.readline()
+"#;
+
+    /// Cliente falso preso: ignora SIGINT/SIGTERM (como um cliente VPN
+    /// travado no token) e sai de 43 so com SIGQUIT (Ctrl+\\ do terminal).
+    const FAKE_STUCK: &str = r#"
+import signal, sys
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+signal.signal(signal.SIGQUIT, lambda *a: sys.exit(43))
+sys.stdout.write("Code: "); sys.stdout.flush()
+sys.stdin.readline()
+"#;
+
+    const FAKE_IMMEDIATE: &str = "import sys; sys.exit(0)\n";
+
+    fn need_python() -> bool {
+        match std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+        {
+            Ok(_) => true,
+            Err(e) => {
+                eprintln!("e2e: python3 indisponivel, pulando ({e})");
+                false
+            }
+        }
+    }
+
+    fn wait_for(rx: &std::sync::mpsc::Receiver<String>, needle: &str) -> Option<String> {
+        let mut acc = String::new();
+        let start = std::time::Instant::now();
+        while !acc.contains(needle) {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(chunk) => acc.push_str(&chunk),
+                Err(_) if start.elapsed() > Duration::from_secs(10) => return None,
+                Err(_) => {}
+            }
+        }
+        Some(acc)
+    }
+
+    #[test]
+    fn pty_delivers_output_and_password_bytes() {
+        if !need_python() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let saved = tmp.path().join("pw");
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let (etx, erx) = std::sync::mpsc::channel::<i64>();
+        let handle = Pty
+            .start_cmd(
+                vec![
+                    "python3".into(),
+                    "-c".into(),
+                    FAKE_LOGIN.into(),
+                    saved.to_str().unwrap().to_string(),
+                ],
+                move |t| {
+                    let _ = tx.send(t.to_string());
+                },
+                move |c| {
+                    let _ = etx.send(c);
+                },
+            )
+            .unwrap();
+
+        assert!(
+            wait_for(&rx, "Password: ").is_some(),
+            "o prompt da senha nao chegou pela saida"
+        );
+        // a sessao escreve a senha com final "\n" (mesmo criterio do Python)
+        handle.write("senha123\n").unwrap();
+        assert_eq!(
+            erx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            0,
+            "cliente falso deveria sair de 0"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&saved).unwrap(),
+            "senha123\n",
+            "a senha nao chegou byte a byte ao cliente"
+        );
+    }
+
+    #[test]
+    fn clean_stop_delivers_sigint() {
+        if !need_python() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let (etx, erx) = std::sync::mpsc::channel::<i64>();
+        let handle = Pty
+            .start_cmd(
+                vec!["python3".into(), "-c".into(), FAKE_CLEAN.into()],
+                move |t| {
+                    let _ = tx.send(t.to_string());
+                },
+                move |c| {
+                    let _ = etx.send(c);
+                },
+            )
+            .unwrap();
+
+        assert!(wait_for(&rx, "ready").is_some());
+        handle.stop(false); // Ctrl+C: logout limpo
+        assert_eq!(
+            erx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            42,
+            "Ctrl+C deveria chegar como SIGINT"
+        );
+    }
+
+    #[test]
+    fn stuck_client_ignores_clean_stop_and_dies_on_force() {
+        if !need_python() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let (etx, erx) = std::sync::mpsc::channel::<i64>();
+        let handle = Pty
+            .start_cmd(
+                vec!["python3".into(), "-c".into(), FAKE_STUCK.into()],
+                move |t| {
+                    let _ = tx.send(t.to_string());
+                },
+                move |c| {
+                    let _ = etx.send(c);
+                },
+            )
+            .unwrap();
+
+        assert!(wait_for(&rx, "Code: ").is_some());
+        // bug da 0.3.0: o "Cancelar" nunca pode travar a tela — um cliente
+        // que ignora SIGINT precisa morrer com o Ctrl+\\ (SIGQUIT ao grupo).
+        handle.stop(false);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            erx.try_recv().is_err(),
+            "cliente que ignora SIGINT nao pode morrer no stop normal"
+        );
+        handle.stop(true); // Ctrl+\
+        assert_eq!(
+            erx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            43,
+            "o Ctrl+\\ deveria chegar como SIGQUIT"
+        );
+    }
+
+    #[test]
+    fn write_after_close_is_an_error() {
+        if !need_python() {
+            return;
+        }
+        let (_tx, _rx) = std::sync::mpsc::channel::<String>();
+        let (etx, erx) = std::sync::mpsc::channel::<i64>();
+        let handle = Pty
+            .start_cmd(
+                vec!["python3".into(), "-c".into(), FAKE_IMMEDIATE.into()],
+                |_t| {},
+                move |c| {
+                    let _ = etx.send(c);
+                },
+            )
+            .unwrap();
+        assert_eq!(erx.recv_timeout(Duration::from_secs(10)).unwrap(), 0);
+        let e = handle.write("x").unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotConnected);
     }
 }
