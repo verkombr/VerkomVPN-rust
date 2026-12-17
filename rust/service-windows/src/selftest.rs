@@ -78,6 +78,7 @@ pub fn run() -> Result<(), String> {
     let t2 = thread::spawn(move || {
         let _ = pipe::wait_client(raw(hraw), raw(stop2));
     });
+    eprintln!("selftest: estagio 2 (conectando)");
     match pipe::connect_client(3000, 1, true) {
         Ok(_) => return Err("o app aceitou um pipe que não é do serviço".into()),
         Err(e) => {
@@ -86,10 +87,13 @@ pub fn run() -> Result<(), String> {
             }
         }
     }
+    eprintln!("selftest: estagio 2 (recusado como esperado)");
     // Python: `t.join(5)` com thread daemon — aqui destrava o espera para
     // o processo poder terminar
+    eprintln!("selftest: estagio 2 (set stop)");
     let _ = unsafe { SetEvent(stop) };
     pipe::disconnect_client(h.handle());
+    eprintln!("selftest: estagio 2 (desconectado)");
     let _ = t2.join();
     println!("pipe com dono errado recusado: ok");
 
