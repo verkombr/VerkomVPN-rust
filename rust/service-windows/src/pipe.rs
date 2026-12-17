@@ -403,6 +403,10 @@ mod imp {
 
     /// Dono do pipe em SID string (Python `pipe_owner_sid`).
     pub fn pipe_owner_sid(h: HANDLE) -> io::Result<String> {
+        // Marcadores finos (diagnostico temporario): o selftest do CI morre
+        // com fast-fail 0xC0000409 entre "owner_sid" e "owner_sid fim";
+        // cada chamada fica isolada para achar qual dispara.
+        eprintln!("[dbg] owner_sid: get_security_info");
         let mut dono = PSID(std::ptr::null_mut());
         let rc = unsafe {
             GetSecurityInfo(
@@ -416,19 +420,28 @@ mod imp {
                 None,
             )
         };
+        eprintln!("[dbg] owner_sid: rc={} dono={:#x}", rc.0, dono.0 as usize);
         if rc.0 != 0 {
             return Err(io::Error::last_os_error());
         }
         let mut psz = PWSTR(std::ptr::null_mut());
-        let resultado = (|| -> io::Result<String> {
-            unsafe { ConvertSidToStringSidW(dono, &mut psz) }.map_err(|e| io_err(&e))?;
+        let convert_ok = unsafe { ConvertSidToStringSidW(dono, &mut psz) }.is_ok();
+        eprintln!(
+            "[dbg] owner_sid: convert ok={} psz={:#x}",
+            convert_ok, psz.0 as usize
+        );
+        let resultado = if convert_ok {
             unsafe { psz.to_string() }
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
-        })();
+        } else {
+            Err(io::Error::other("ConvertSidToStringSidW falhou"))
+        };
+        eprintln!("[dbg] owner_sid: to_string fim");
         unsafe {
             LocalFree(HLOCAL(psz.0 as *mut std::ffi::c_void));
             dono.free(); // FreeSid
         }
+        eprintln!("[dbg] owner_sid: liberado");
         resultado
     }
 
