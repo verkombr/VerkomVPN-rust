@@ -196,11 +196,12 @@ pub fn run_installer(path: &Path) -> UpdateOutcome {
             SW_SHOWNORMAL,
         )
     };
-    if r as i32 > 32 {
+    let code = r as i32;
+    if code > 32 {
         UpdateOutcome::InstallerLaunched
     } else {
         UpdateOutcome::Failed(format!(
-            "não foi possível abrir o instalador (código do Windows {r})"
+            "não foi possível abrir o instalador (código do Windows {code})"
         ))
     }
 }
@@ -294,9 +295,19 @@ fn last_line(stderr: &[u8], stdout: &[u8]) -> String {
 /// (Python `os.execv("/usr/bin/verkomvpn", ["/usr/bin/verkomvpn"])`).
 /// `true` quando o `execv` substituiu o processo (nao retorna);
 /// `false` se o binario nao estiver disponivel — o app segue aberto.
+#[cfg(not(windows))]
 pub fn restart_app() -> bool {
     // `execv` nao retorna no sucesso (substitui o processo)
     nix::unistd::execv(c"/usr/bin/verkomvpn", &[c"/usr/bin/verkomvpn"]).is_ok()
+}
+
+/// Windows nao tem esse fluxo: o instalador fecha o app, atualiza e
+/// reabre o app (Python `QTimer.singleShot(1500, app.quit)`); o botao
+/// "Reiniciar" so aparece depois de instalar o .deb. So' por isso o
+/// metodo existe aqui: `false`.
+#[cfg(windows)]
+pub fn restart_app() -> bool {
+    false
 }
 
 #[cfg(test)]

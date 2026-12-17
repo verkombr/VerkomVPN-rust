@@ -16,6 +16,8 @@ ureq.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 rustls-native-certs.workspace = true
+# so' no Linux: o nix nao existe no Windows (pty, sudo/su, uid)
+[target.'cfg(not(windows))'.dependencies]
 nix.workspace = true
 
 # so' no Windows (ShellExecuteW da atualizacao; -D warnings acusaria

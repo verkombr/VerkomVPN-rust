@@ -11,11 +11,11 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Map, Value};
 use verkomvpn_core::config::Config;
 use verkomvpn_core::gateway;
-use verkomvpn_core::session::{self, Backend, Session};
+use verkomvpn_core::session::{self, Session};
 use verkomvpn_core::updates as core_updates;
 use verkomvpn_core::{engine_label, PROBE_TIMEOUT};
 
-use crate::backend::{self, Pty};
+use crate::backend;
 use crate::loop_::Loop as UiLoop;
 use crate::secrets::Passwords;
 
@@ -1024,7 +1024,7 @@ impl AppState {
             Arc::new(UiBridge {
                 loop_: self.loop_.clone(),
             }),
-            Arc::new(Pty) as Arc<dyn Backend>,
+            backend::new_backend(),
             self.loop_.clone(),
             tls_probe(),
         );
@@ -1857,7 +1857,7 @@ mod tests {
                 Arc::new(UiBridge {
                     loop_: loop_.clone(),
                 }),
-                Arc::new(Pty) as Arc<dyn Backend>,
+                backend::new_backend(),
                 loop_,
                 tls_probe(),
             )

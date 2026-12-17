@@ -11,6 +11,8 @@
 
 mod autostart;
 mod backend;
+#[cfg(not(windows))]
+mod backend_linux;
 mod loop_;
 mod secrets;
 mod single_instance;
