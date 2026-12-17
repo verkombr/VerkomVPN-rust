@@ -24,7 +24,7 @@ fn raw(h: SendHandle) -> windows::Win32::Foundation::HANDLE {
 
 fn stop_event() -> Result<windows::Win32::Foundation::HANDLE, String> {
     // Python: `win32event.CreateEvent(None, True, False, None)`
-    Ok(unsafe { CreateEventW(None, true, false, None) }.map_err(|e| e.to_string())?)
+    unsafe { CreateEventW(None, true, false, None) }.map_err(|e| e.to_string())
 }
 
 pub fn run() -> Result<(), String> {

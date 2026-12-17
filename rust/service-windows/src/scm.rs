@@ -36,7 +36,7 @@ fn win32_code(e: &WError) -> u32 {
 }
 
 fn io_err(e: &WError) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, e.to_string())
+    io::Error::other(e.to_string())
 }
 
 fn open_scm() -> io::Result<SC_HANDLE> {
@@ -68,7 +68,7 @@ fn wait_status(
 /// Python `install()`: atualiza a config existente ou cria, depois inicia.
 pub fn install() -> io::Result<()> {
     // Python: exe = f'"{os.path.abspath(sys.executable)}"'
-    let exe = std::env::current_exe().map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    let exe = std::env::current_exe().map_err(io::Error::other)?;
     let binary = format!("\"{}\"", exe.to_string_lossy());
     let binary_h = HSTRING::from(binary.as_str());
     let display = HSTRING::from(SERVICE_DISPLAY_NAME);

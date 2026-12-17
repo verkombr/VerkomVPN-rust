@@ -105,7 +105,7 @@ mod imp {
         let mut r = HANDLE::default();
         let mut w = HANDLE::default();
         unsafe { CreatePipe(&mut r, &mut w, None, 0) }
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| io::Error::other(e.to_string()))?;
         Ok((r, w))
     }
 
@@ -130,13 +130,8 @@ mod imp {
     /// (Python `kill_tree`: `subprocess.run(..., capture_output=True,
     /// creationflags=CREATE_NO_WINDOW)`).
     fn kill_tree(pid: u32) {
-        let argv = vec![
-            "taskkill".to_string(),
-            "/PID".to_string(),
-            pid.to_string(),
-            "/T".to_string(),
-            "/F".to_string(),
-        ];
+        let pid_s = pid.to_string();
+        let argv = ["taskkill", "/PID", pid_s.as_str(), "/T", "/F"];
         let cmd = argv
             .iter()
             .map(|a| quote_arg(a))
@@ -316,7 +311,7 @@ mod imp {
             self.kill();
         }
         fn kill(&self) {
-            (self.log)(&"pipe: encerrando");
+            (self.log)("pipe: encerrando");
             kill_tree(self.pid);
         }
     }

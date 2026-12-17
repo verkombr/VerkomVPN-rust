@@ -115,7 +115,7 @@ mod imp {
     }
 
     fn io_err(e: &WError) -> io::Error {
-        io::Error::new(io::ErrorKind::Other, e.to_string())
+        io::Error::other(e.to_string())
     }
 
     /// O app nao conseguiu falar com o servico (Python
@@ -212,8 +212,10 @@ mod imp {
         /// Devolve bytes; `Vec` vazio quando o outro lado fecha
         /// (Python: `b""`).
         pub fn read(&self) -> io::Result<Vec<u8>> {
-            let mut ov = OVERLAPPED::default();
-            ov.hEvent = self.inner.rev;
+            let mut ov = OVERLAPPED {
+                hEvent: self.inner.rev,
+                ..Default::default()
+            };
             let mut buf = vec![0u8; BUFSIZE as usize];
             let mut n = 0u32;
             // Com FILE_FLAG_OVERLAPPED o ReadFile "falha" com
@@ -251,8 +253,10 @@ mod imp {
             if self.inner.closed.load(Ordering::SeqCst) {
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe fechado"));
             }
-            let mut ov = OVERLAPPED::default();
-            ov.hEvent = self.inner.wev;
+            let mut ov = OVERLAPPED {
+                hEvent: self.inner.wev,
+                ..Default::default()
+            };
             // Mesma regra do `read`: ERROR_IO_PENDING (997) no WriteFile
             // e' o caminho normal do I/O sobreposto, nao um erro.
             let r = (|| -> windows::core::Result<()> {
@@ -353,8 +357,10 @@ mod imp {
     /// (`stop_event` foi setado antes da leitura do cliente).
     pub fn wait_client(h: HANDLE, stop_event: HANDLE) -> io::Result<bool> {
         let ev = unsafe { CreateEventW(None, TRUE, FALSE, None) }.map_err(|e| io_err(&e))?;
-        let mut ov = OVERLAPPED::default();
-        ov.hEvent = ev;
+        let mut ov = OVERLAPPED {
+            hEvent: ev,
+            ..Default::default()
+        };
         let resultado = match unsafe { ConnectNamedPipe(h, Some(&mut ov)) } {
             Ok(()) => true,
             Err(e) => match win32_code(&e) {

@@ -51,10 +51,7 @@ fn pipe_send(conn: &OverlappedPipe, log: &Log, msg: &Value) {
 /// Fabrica de processos do `ServiceCore` (Python `make_runner`): so' existe
 /// o runner por pipes — RUST-PORT 3.3.
 fn make_runner(argv: &[String], args: RfArgs, log: Arc<Log>) -> Result<PipeRunner, io::Error> {
-    let amostra: Vec<String> = argv
-        .get(1..3)
-        .map(|v| v.iter().cloned().collect())
-        .unwrap_or_default();
+    let amostra: Vec<String> = argv.get(1..3).map(|v| v.to_vec()).unwrap_or_default();
     log.write(&format!("runner=pipe argv={amostra:?} ..."));
     let log2 = log.clone();
     PipeRunner::new(
