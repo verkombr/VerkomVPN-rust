@@ -215,14 +215,21 @@ mod imp {
             let mut ov = OVERLAPPED::default();
             ov.hEvent = self.inner.rev;
             let mut buf = vec![0u8; BUFSIZE as usize];
-            let n = (|| -> windows::core::Result<u32> {
-                unsafe { ReadFile(self.inner.h, Some(&mut buf), None, Some(&mut ov)) }?;
-                let mut n = 0u32;
-                unsafe { GetOverlappedResult(self.inner.h, &ov, &mut n, TRUE) }?;
-                Ok(n)
+            let mut n = 0u32;
+            // Com FILE_FLAG_OVERLAPPED o ReadFile "falha" com
+            // ERROR_IO_PENDING (997) quando a operacao fica pendente:
+            // quem devolve o resultado e o GetOverlappedResult (o
+            // win32file Python ignora o 997 justamente por isso).
+            let r = (|| -> windows::core::Result<()> {
+                match unsafe { ReadFile(self.inner.h, Some(&mut buf), None, Some(&mut ov)) } {
+                    Ok(()) => Ok(()),
+                    Err(e) if win32_code(&e) == ERROR_IO_PENDING => Ok(()),
+                    Err(e) => Err(e),
+                }?;
+                unsafe { GetOverlappedResult(self.inner.h, &ov, &mut n, TRUE) }
             })();
-            match n {
-                Ok(n) => {
+            match r {
+                Ok(()) => {
                     buf.truncate(n as usize);
                     Ok(buf)
                 }
@@ -246,11 +253,16 @@ mod imp {
             }
             let mut ov = OVERLAPPED::default();
             ov.hEvent = self.inner.wev;
+            // Mesma regra do `read`: ERROR_IO_PENDING (997) no WriteFile
+            // e' o caminho normal do I/O sobreposto, nao um erro.
             let r = (|| -> windows::core::Result<()> {
-                unsafe { WriteFile(self.inner.h, Some(data), None, Some(&mut ov)) }?;
+                match unsafe { WriteFile(self.inner.h, Some(data), None, Some(&mut ov)) } {
+                    Ok(()) => Ok(()),
+                    Err(e) if win32_code(&e) == ERROR_IO_PENDING => Ok(()),
+                    Err(e) => Err(e),
+                }?;
                 let mut n = 0u32;
-                unsafe { GetOverlappedResult(self.inner.h, &ov, &mut n, TRUE) }?;
-                Ok(())
+                unsafe { GetOverlappedResult(self.inner.h, &ov, &mut n, TRUE) }
             })();
             match r {
                 Ok(()) => Ok(()),
