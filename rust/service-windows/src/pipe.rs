@@ -368,10 +368,8 @@ mod imp {
                 // um app ja estava na frente da fila
                 ERROR_PIPE_CONNECTED => true,
                 ERROR_IO_PENDING => {
-                    eprintln!("[dbg] wait_client: pendente (WaitForMultipleObjects)"); // diagnostico temporario
                     let which =
                         unsafe { WaitForMultipleObjects(&[ev, stop_event], FALSE, INFINITE) };
-                    eprintln!("[dbg] wait_client: acordou which={}", which.0); // diagnostico temporario
                     if which == WAIT_OBJECT_0 {
                         // conexao completou; confere o resultado do I/O
                         let mut n = 0u32;
@@ -490,9 +488,7 @@ mod imp {
         timeout_ms: u32,
         verify_owner: bool,
     ) -> Result<OverlappedPipe, AttemptErr> {
-        eprintln!("[dbg] attempt: wait_named_pipe ({timeout_ms}ms)"); // diagnostico temporario
         if unsafe { WaitNamedPipeW(nome, timeout_ms) }.0 == 0 {
-            eprintln!("[dbg] attempt: wait_named_pipe FALHOU"); // diagnostico temporario
             return Err(map_err_code(
                 io::Error::last_os_error()
                     .raw_os_error()
@@ -500,7 +496,6 @@ mod imp {
                     .unwrap_or(0),
             ));
         }
-        eprintln!("[dbg] attempt: create_file"); // diagnostico temporario
         let h = match unsafe {
             CreateFileW(
                 nome,
@@ -514,15 +509,11 @@ mod imp {
         } {
             Ok(h) => h,
             Err(e) => {
-                eprintln!("[dbg] attempt: create_file FALHOU"); // diagnostico temporario
                 return Err(map_err_code(win32_code(&e)));
             }
         };
-        eprintln!("[dbg] attempt: create_file ok (verify_owner={verify_owner})"); // diagnostico temporario
         if verify_owner {
-            eprintln!("[dbg] attempt: owner_sid"); // diagnostico temporario
             let dono = pipe_owner_sid(h).ok(); // Python: except -> owner = None
-            eprintln!("[dbg] attempt: owner_sid fim ({dono:?})"); // diagnostico temporario
             if dono.as_deref() != Some(SYSTEM_SID) {
                 unsafe {
                     let _ = CloseHandle(h);

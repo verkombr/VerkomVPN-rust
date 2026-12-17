@@ -20,24 +20,39 @@ pub fn expand_newlines(text: &str) -> String {
     text.replace('\n', PIPE_NEWLINE)
 }
 
-/// CPython `list2cmdline`: aspa dupla quando ha espaco/tab/aspa (ou so
-/// aspa), com barras duplicadas e aspas escapadas.
+/// CPython `subprocess.list2cmdline`, regra por regra:
+/// - aspas em volta so' quando ha espaco, tab, ou o argumento e' vazio;
+/// - aspa dupla vira `\"`, e as barras logo antes dela sao dobradas;
+/// - barras que nao vem antes de aspa ficam como estao, menos as do fim de
+///   um argumento entre aspas (dobradas, para nao escapar a aspa final).
 pub fn quote_arg(arg: &str) -> String {
-    if !arg.is_empty() && arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"')) {
-        let mut out = String::with_capacity(arg.len() + 2);
+    let needquote = arg.is_empty() || arg.contains(' ') || arg.contains('\t');
+    let mut out = String::with_capacity(arg.len() + 2);
+    if needquote {
         out.push('"');
-        for c in arg.chars() {
-            match c {
-                '\\' => out.push_str("\\\\"),
-                '"' => out.push_str("\\\""),
-                c => out.push(c),
+    }
+    let mut bs = 0usize;
+    for c in arg.chars() {
+        match c {
+            '\\' => bs += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(bs * 2));
+                bs = 0;
+                out.push_str("\\\"");
+            }
+            c => {
+                out.push_str(&"\\".repeat(bs));
+                bs = 0;
+                out.push(c);
             }
         }
-        out.push('"');
-        out
-    } else {
-        arg.to_string()
     }
+    out.push_str(&"\\".repeat(bs));
+    if needquote {
+        out.push_str(&"\\".repeat(bs));
+        out.push('"');
+    }
+    out
 }
 
 #[cfg(windows)]
@@ -53,13 +68,15 @@ mod imp {
     use std::thread;
 
     use windows::core::{HSTRING, PSTR, PWSTR};
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, TRUE};
+    use windows::Win32::Foundation::{
+        CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT, TRUE,
+    };
     use windows::Win32::Globalization::{GetACP, WideCharToMultiByte};
     use windows::Win32::Security::SECURITY_ATTRIBUTES;
     use windows::Win32::System::Pipes::CreatePipe;
     use windows::Win32::System::Threading::{
         CreateProcessW, GetExitCodeProcess, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE,
-        PROCESS_INFORMATION, STARTUPINFOW,
+        PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
     };
 
     use verkomvpn_core::servicecore::Runner;
@@ -101,11 +118,9 @@ mod imp {
         out
     }
 
-    /// Um par de pipes (Python: `subprocess.PIPE`). Com
-    /// `bInheritHandle` nas duas pontas, como o `subprocess` do CPython
-    /// (`_winapi.CreatePipe(None, True)`): sem isso, o `CreateProcessW`
-    /// (`bInheritHandles=TRUE`) nao entrega as pontas ao filho e o
-    /// stdin/stdout dele ficam invalidos.
+    /// Um par de pipes (Python: `subprocess.PIPE`). Nasce herdavel nas duas
+    /// pontas (`_winapi.CreatePipe(None, True)`); quem chama tira a heranca
+    /// da ponta que fica no servico com `keep_in_parent`.
     fn pipe_pair() -> io::Result<(HANDLE, HANDLE)> {
         let sa = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -117,6 +132,23 @@ mod imp {
         unsafe { CreatePipe(&mut r, &mut w, Some(&sa), 0) }
             .map_err(|e| io::Error::other(e.to_string()))?;
         Ok((r, w))
+    }
+
+    /// A ponta que fica no servico nao pode ir para o filho (o CPython faz o
+    /// mesmo com `_make_inheritable` so' nas pontas do filho). Senao o filho
+    /// (e os processos que o OpenConnect abre) seguram uma copia, e o fim da
+    /// saida ou o fechamento da entrada nunca chegam.
+    fn keep_in_parent(h: HANDLE) -> io::Result<()> {
+        unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }
+            .map_err(|e| io::Error::other(e.to_string()))
+    }
+
+    fn close_all(hs: &[HANDLE]) {
+        for h in hs {
+            unsafe {
+                let _ = CloseHandle(*h);
+            }
+        }
     }
 
     /// Handle de processo trafegando para a thread do pump: o filho ja'
@@ -152,8 +184,15 @@ mod imp {
             Ok(p) => p,
             Err(_) => return,
         };
+        if keep_in_parent(out_r).is_err() {
+            close_all(&[out_r, out_w]);
+            return;
+        }
+        // sem STARTF_USESTDHANDLES o Windows ignora os hStd* e o filho ganha
+        // um console oculto proprio
         let si = STARTUPINFOW {
             cb: size_of::<STARTUPINFOW>() as u32,
+            dwFlags: STARTF_USESTDHANDLES,
             hStdOutput: out_w,
             hStdError: out_w,
             ..Default::default()
@@ -174,15 +213,20 @@ mod imp {
             )
             .is_ok()
         };
+        // o filho ja' tem a sua copia da ponta de escrita
+        close_all(&[out_w]);
         if !ok {
+            close_all(&[out_r]);
             return;
         }
-        let _code = wait_process(pi.hProcess);
-        // a saida capturada do taskkill e descartada (Python: `capture_output`)
         unsafe {
-            let _ = CloseHandle(out_r);
-            let _ = CloseHandle(out_w);
+            let _ = CloseHandle(pi.hThread);
         }
+        // le e descarta a saida ate o fim (Python: `capture_output`), para o
+        // taskkill nunca travar com o pipe cheio
+        let mut out = unsafe { File::from_raw_handle(out_r.0) };
+        let _ = io::copy(&mut out, &mut io::sink());
+        let _code = wait_process(pi.hProcess);
     }
 
     /// Thread que repassa a saida do OpenConnect e, ao fim, o codigo de
@@ -237,9 +281,22 @@ mod imp {
         ) -> io::Result<Self> {
             let log: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(log);
             let (stdin_r, stdin_w) = pipe_pair()?;
-            let (stdout_r, stdout_w) = pipe_pair()?;
+            let (stdout_r, stdout_w) = match pipe_pair() {
+                Ok(p) => p,
+                Err(e) => {
+                    close_all(&[stdin_r, stdin_w]);
+                    return Err(e);
+                }
+            };
+            if let Err(e) = keep_in_parent(stdin_w).and_then(|()| keep_in_parent(stdout_r)) {
+                close_all(&[stdin_r, stdin_w, stdout_r, stdout_w]);
+                return Err(e);
+            }
+            // sem STARTF_USESTDHANDLES o Windows ignora os hStd*: o filho ganha
+            // um console oculto, espera a senha nele e a saida nunca chega
             let si = STARTUPINFOW {
                 cb: size_of::<STARTUPINFOW>() as u32,
+                dwFlags: STARTF_USESTDHANDLES,
                 hStdInput: stdin_r,
                 hStdOutput: stdout_w,
                 hStdError: stdout_w, // Python: `stderr=subprocess.STDOUT`
@@ -277,13 +334,12 @@ mod imp {
                 .is_ok()
             };
             if !ok {
-                unsafe {
-                    let _ = CloseHandle(stdin_r);
-                    let _ = CloseHandle(stdin_w);
-                    let _ = CloseHandle(stdout_r);
-                    let _ = CloseHandle(stdout_w);
-                }
-                return Err(io::Error::last_os_error());
+                let err = io::Error::last_os_error();
+                close_all(&[stdin_r, stdin_w, stdout_r, stdout_w]);
+                return Err(err);
+            }
+            unsafe {
+                let _ = CloseHandle(pi.hThread);
             }
             // o filho herda as pontas contrarias; a gente guarda so' o
             // stdin de escrita e o stdout de leitura (Python: `Popen`)
@@ -344,21 +400,33 @@ mod tests {
         assert_eq!(expand_newlines("\n"), "\r\r\n");
     }
 
+    /// Casos gerados com o proprio `subprocess.list2cmdline` do CPython.
     #[test]
     fn quote_arg_matches_cpython_list2cmdline() {
-        // mesma regra do CPython: so' aspa com espaco/tab/aspa, barras
-        // duplicadas, aspas escapadas
-        assert_eq!(
-            quote_arg("C:\\oc\\openconnect.exe"),
-            "C:\\oc\\openconnect.exe"
-        );
-        assert_eq!(
-            quote_arg("C:\\Meu App\\x.exe"),
-            "\"C:\\\\Meu App\\\\x.exe\""
-        );
-        assert_eq!(quote_arg("C:\\a b\\c\\\"d"), "\"C:\\\\a b\\\\c\\\\\\\"d\"");
-        assert_eq!(quote_arg("x y"), "\"x y\"");
-        assert_eq!(quote_arg("a\"b"), "\"a\\\"b\"");
-        assert_eq!(quote_arg("plain"), "plain");
+        let casos: &[(&str, &str)] = &[
+            (r"C:\oc\openconnect.exe", r"C:\oc\openconnect.exe"),
+            (
+                r"C:\Program Files\VerkomVPN\openconnect\openconnect.exe",
+                r#""C:\Program Files\VerkomVPN\openconnect\openconnect.exe""#,
+            ),
+            ("x y", r#""x y""#),
+            (r#"a"b"#, r#"a\"b"#),
+            ("plain", "plain"),
+            ("", r#""""#),
+            (r"a\\b", r"a\\b"),
+            (r"x\ y\", r#""x\ y\\""#),
+            (r#"C:\a b\c\"d"#, r#""C:\a b\c\\\"d""#),
+            (r"DOMINIO\joao", r"DOMINIO\joao"),
+            ("tab\there", "\"tab\there\""),
+            (r"fim\", r"fim\"),
+            (r"a b\\", r#""a b\\\\""#),
+            (
+                "set /p X= & echo VERKOM_!X!",
+                r#""set /p X= & echo VERKOM_!X!""#,
+            ),
+        ];
+        for (arg, esperado) in casos {
+            assert_eq!(quote_arg(arg), *esperado, "argumento {arg:?}");
+        }
     }
 }
