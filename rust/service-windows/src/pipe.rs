@@ -80,16 +80,17 @@ mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use windows::core::{Error as WError, Free, HSTRING, PWSTR};
+    use windows::core::{Error as WError, HSTRING, PWSTR};
     use windows::Win32::Foundation::{
-        CloseHandle, LocalFree, FALSE, HANDLE, HLOCAL, TRUE, WAIT_OBJECT_0,
+        CloseHandle, LocalFree, BOOL, FALSE, HANDLE, HLOCAL, TRUE, WAIT_OBJECT_0,
     };
     use windows::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
         GetSecurityInfo, SDDL_REVISION, SE_KERNEL_OBJECT,
     };
     use windows::Win32::Security::{
-        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+        GetSecurityDescriptorOwner, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_ATTRIBUTES,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES,
@@ -402,61 +403,53 @@ mod imp {
     }
 
     /// Dono do pipe em SID string (Python `pipe_owner_sid`).
+    ///
+    /// Mesma sequencia do Python: `GetSecurityInfo` (o SD inteiro) ->
+    /// `GetSecurityDescriptorOwner` (o dono e' um ponteiro DENTRO do SD) ->
+    /// `ConvertSidToStringSidW`. Nao se chama `FreeSid`: o dono pertence ao
+    /// SD e o Python nunca chama `FreeSid` — chama-lo no ponteiro que
+    /// `GetSecurityInfo` devolve para SID well-known (no CI o dono do pipe
+    /// e' `S-1-5-32-544`, Administrators, porque a SDDL do selftest nao
+    /// tem dono explicito) derrubava o processo com fast-fail `0xC0000409`.
     pub fn pipe_owner_sid(h: HANDLE) -> io::Result<String> {
-        // Marcadores finos (diagnostico temporario): o selftest do CI morre
-        // com fast-fail 0xC0000409 entre "owner_sid" e "owner_sid fim";
-        // cada chamada fica isolada para achar qual dispara.
-        eprintln!("[dbg] owner_sid: get_security_info");
-        let mut dono = PSID(std::ptr::null_mut());
+        let mut sd = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
         let rc = unsafe {
             GetSecurityInfo(
                 h,
                 SE_KERNEL_OBJECT,
                 OWNER_SECURITY_INFORMATION,
-                Some(&mut dono),
                 None,
                 None,
                 None,
                 None,
+                Some(&mut sd),
             )
         };
-        eprintln!("[dbg] owner_sid: rc={} dono={:#x}", rc.0, dono.0 as usize);
         if rc.0 != 0 {
             return Err(io::Error::last_os_error());
         }
+        let mut dono = PSID(std::ptr::null_mut());
+        let mut ownerdefaulted = BOOL(0);
+        let dono_ok = unsafe {
+            GetSecurityDescriptorOwner(sd, &mut dono as *mut PSID, &mut ownerdefaulted as *mut BOOL)
+        }
+        .is_ok();
         let mut psz = PWSTR(std::ptr::null_mut());
-        let convert_ok = unsafe { ConvertSidToStringSidW(dono, &mut psz) }.is_ok();
-        eprintln!(
-            "[dbg] owner_sid: convert ok={} psz={:#x}",
-            convert_ok, psz.0 as usize
-        );
+        let convert_ok = dono_ok && unsafe { ConvertSidToStringSidW(dono, &mut psz) }.is_ok();
         let resultado = if convert_ok {
             unsafe { psz.to_string() }
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
         } else {
-            Err(io::Error::other("ConvertSidToStringSidW falhou"))
+            Err(io::Error::other(
+                "GetSecurityDescriptorOwner/ConvertSidToStringSidW falharam",
+            ))
         };
-        eprintln!("[dbg] owner_sid: to_string fim");
-        // Sanea os ponteiros ANTES de liberar: `ch0` e' o 'S' (0x53) da
-        // string e `rev` e' o byte 0 do SID (1). Se estivesse corrompido,
-        // ja' aparecer aqui.
-        let sid_text = resultado.as_deref().unwrap_or_default();
-        let (ch0, rev) = unsafe { (*psz.0, *(dono.0 as *const u8)) };
-        eprintln!(
-            "[dbg] owner_sid: localfree psz={p:#x} ch0={ch0:#04x} sid={sid_text}",
-            p = psz.0 as usize
-        );
         unsafe {
             LocalFree(HLOCAL(psz.0 as *mut std::ffi::c_void));
+            // SD alocado pelo GetSecurityInfo: LocalFree (o Python libera
+            // quando o objeto pywin32 e' coletado)
+            LocalFree(HLOCAL(sd.0));
         }
-        eprintln!(
-            "[dbg] owner_sid: freesid dono={d:#x} rev={rev}",
-            d = dono.0 as usize
-        );
-        unsafe {
-            dono.free(); // FreeSid
-        }
-        eprintln!("[dbg] owner_sid: liberado");
         resultado
     }
 
