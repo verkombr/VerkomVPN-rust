@@ -306,12 +306,19 @@ impl Session {
             return;
         }
         let key = format!("{host}:{port}");
-        let state = cert::check_pin(&self.config.lock().unwrap().certs(), &key, sha);
+        // le do disco: o app pode ter salvo algo depois que a sessao comecou
+        let state = {
+            let mut cfg = self.config.lock().unwrap();
+            cfg.refresh();
+            cert::check_pin(&cfg.certs(), &key, sha)
+        };
         if matches!(state, cert::PinState::New | cert::PinState::Ok) {
             if state == cert::PinState::New {
-                let mut cfg = self.config.lock().unwrap();
-                cfg.certs_mut().insert(key.clone(), sha.into());
-                let _ = cfg.save();
+                if let Err(e) = self.config.lock().unwrap().record_cert(&key, sha) {
+                    self.ui.log(&format!(
+                        "Não foi possível salvar o certificado de {key}: {e}"
+                    ));
+                }
                 self.ui
                     .log(&format!("Certificado de {key} registrado: {sha}"));
             }
@@ -338,10 +345,10 @@ impl Session {
                     return;
                 }
                 if trust {
-                    {
-                        let mut cfg = s.config.lock().unwrap();
-                        cfg.certs_mut().insert(key2.clone(), sha2.clone().into());
-                        let _ = cfg.save();
+                    if let Err(e) = s.config.lock().unwrap().record_cert(&key2, &sha2) {
+                        s.ui.log(&format!(
+                            "Não foi possível salvar o certificado de {key2}: {e}"
+                        ));
                     }
                     s.start_tunnel(idx, &host2, port, &sha2, pin2.as_deref());
                 } else {

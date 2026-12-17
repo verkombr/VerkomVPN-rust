@@ -128,7 +128,59 @@ impl Config {
     }
 
     /// Gravacao atomica (`.tmp` + rename), permissao 0600 no Linux.
+    /// Grava a configuracao. Certificados que ja estao no disco e faltam na
+    /// memoria sao mantidos: o app e a sessao tem cada um a sua copia, e uma
+    /// copia antiga nunca pode apagar um certificado fixado (senao a proxima
+    /// conexao aceitaria um certificado diferente como "novo", sem aviso).
     pub fn save(&self) -> io::Result<()> {
+        let mut data = self.data.clone();
+        if let Some(disk) = self.disk_certs() {
+            if let Some(certs) = data
+                .as_object_mut()
+                .and_then(|o| o.get_mut("certs"))
+                .and_then(Value::as_object_mut)
+            {
+                for (k, v) in disk {
+                    certs.entry(k).or_insert(v);
+                }
+            }
+        }
+        self.write(&data)
+    }
+
+    /// Registra o certificado de um link a partir do que esta no disco, para
+    /// nao sobrescrever preferencias que o app mudou enquanto a sessao rodava.
+    pub fn record_cert(&mut self, key: &str, sha256: &str) -> io::Result<()> {
+        self.refresh();
+        self.certs_mut()
+            .insert(key.to_string(), Value::String(sha256.to_string()));
+        self.save()
+    }
+
+    /// Relê o disco, mas so troca a memoria se o arquivo for lido e
+    /// entendido (nunca fica vazio por um erro de leitura, o que apagaria as
+    /// conexoes na proxima gravacao).
+    pub fn refresh(&mut self) {
+        let Ok(text) = fs::read_to_string(&self.path) else {
+            return;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else {
+            return;
+        };
+        if v.is_object() {
+            self.data = v;
+            self.object_mut("profiles");
+            self.object_mut("certs");
+        }
+    }
+
+    fn disk_certs(&self) -> Option<Map<String, Value>> {
+        let text = fs::read_to_string(&self.path).ok()?;
+        let v: Value = serde_json::from_str(&text).ok()?;
+        v.get("certs").and_then(Value::as_object).cloned()
+    }
+
+    fn write(&self, data: &Value) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
         #[cfg(unix)]
         fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
@@ -138,7 +190,7 @@ impl Config {
             let mut f = fs::File::create(&tmp)?;
             #[cfg(unix)]
             fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-            let text = serde_json::to_string_pretty(&self.data).unwrap_or_else(|_| "{}".into());
+            let text = serde_json::to_string_pretty(data).unwrap_or_else(|_| "{}".into());
             f.write_all(text.as_bytes())?;
             f.flush()?;
         }
@@ -220,6 +272,68 @@ impl Config {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// O app e a sessao tem cada um a sua copia: a copia antiga do app nao
+    /// pode apagar o certificado que a sessao fixou, e a sessao nao pode
+    /// desfazer uma preferencia que o app mudou durante a conexao.
+    #[test]
+    fn copies_never_lose_pinned_certs_or_prefs() {
+        let d = tmpdir();
+        let path = d.path().join("config.json");
+        let mut app = Config::new(path.clone());
+        app.load();
+        app.profiles_mut().insert(
+            "C".into(),
+            serde_json::json!({"gateways": ["a.exemplo.com:443"]}),
+        );
+        app.save().unwrap();
+        let mut session = app.clone();
+
+        // durante a conexao: o app muda o tema, a sessao fixa um certificado
+        app.data
+            .as_object_mut()
+            .unwrap()
+            .insert("theme".into(), "dark".into());
+        app.save().unwrap();
+        session.record_cert("a.exemplo.com:443", "abc").unwrap();
+        // e o app grava de novo a sua copia, que nao tem o certificado
+        app.data
+            .as_object_mut()
+            .unwrap()
+            .insert("last".into(), "C".into());
+        app.save().unwrap();
+
+        let mut disk = Config::new(path);
+        disk.load();
+        assert_eq!(
+            disk.certs()
+                .get("a.exemplo.com:443")
+                .and_then(Value::as_str),
+            Some("abc")
+        );
+        assert_eq!(disk.data.get("theme").and_then(Value::as_str), Some("dark"));
+        assert_eq!(disk.data.get("last").and_then(Value::as_str), Some("C"));
+        assert!(disk.data["profiles"].get("C").is_some());
+    }
+
+    #[test]
+    fn refresh_keeps_memory_when_disk_is_unreadable() {
+        let d = tmpdir();
+        let path = d.path().join("config.json");
+        let mut c = Config::new(path.clone());
+        c.load();
+        c.profiles_mut().insert("C".into(), serde_json::json!({}));
+        fs::write(&path, "{ corrompido").unwrap();
+        c.refresh();
+        assert!(c.data["profiles"].get("C").is_some());
+        c.record_cert("x:1", "y").unwrap();
+        let mut disk = Config::new(path);
+        disk.load();
+        assert!(
+            disk.data["profiles"].get("C").is_some(),
+            "as conexoes nao podem sumir"
+        );
+    }
 
     fn tmpdir() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()

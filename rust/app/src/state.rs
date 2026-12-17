@@ -602,7 +602,8 @@ impl AppState {
                 self.cert = None;
                 self.status = msg;
                 // a sessao pode ter salvo o certificado do link: recarrega
-                self.config.load();
+                // (refresh nao zera a memoria se a leitura falhar)
+                self.config.refresh();
             }
             Message::WindowOpened(id) => self.window = Some(id),
             // `WindowEvent` e' lido no update do main (CloseRequested
