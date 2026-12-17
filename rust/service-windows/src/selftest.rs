@@ -28,6 +28,9 @@ fn stop_event() -> Result<windows::Win32::Foundation::HANDLE, String> {
 }
 
 pub fn run() -> Result<(), String> {
+    // Marcadores de progresso (stderr): se o processo morrer no meio do
+    // autoteste, o log do CI mostra ate' qual estagio ele chegou.
+    eprintln!("selftest: estagio 1 (pipe ida-e-volta)");
     let stop = stop_event()?;
     let h = pipe::create_server(false).map_err(|e| e.to_string())?; // nao roda como SYSTEM
     let got = Arc::new(Mutex::new(None::<Vec<u8>>));
@@ -66,8 +69,10 @@ pub fn run() -> Result<(), String> {
         return Err(format!("pipe: reply={:?}", *reply.lock().unwrap()));
     }
     pipe::disconnect_client(h.handle());
+    eprintln!("selftest: estagio 1 ok");
 
     // o app precisa RECUSAR um pipe cujo dono nao seja SYSTEM
+    eprintln!("selftest: estagio 2 (recusa de dono errado)");
     let hraw = SendHandle(h.handle());
     let stop2 = SendHandle(stop);
     let t2 = thread::spawn(move || {
@@ -89,6 +94,7 @@ pub fn run() -> Result<(), String> {
     println!("pipe com dono errado recusado: ok");
 
     // runner padrao (pipes): entrada e saida com um processo de verdade
+    eprintln!("selftest: estagio 3 (runner por pipes)");
     let outs = Arc::new(Mutex::new(Vec::<String>::new()));
     let codes = Arc::new(Mutex::new(Vec::<i64>::new()));
     let o2 = outs.clone();
@@ -102,9 +108,10 @@ pub fn run() -> Result<(), String> {
         ],
         Box::new(move |s: &str| o2.lock().unwrap().push(s.to_string())),
         Box::new(move |c: i64| c2.lock().unwrap().push(c)),
-        Box::new(|_m| {}),
+        Box::new(|m: &str| eprintln!("selftest: {m}")), // diagnostico no CI
     )
     .map_err(|e| e.to_string())?;
+    eprintln!("selftest: estagio 3 ok (processo iniciado)");
     r.write("OK\n");
     let fim = Instant::now() + Duration::from_secs(15);
     while codes.lock().unwrap().is_empty() && Instant::now() < fim {
