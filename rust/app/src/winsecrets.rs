@@ -80,16 +80,8 @@ impl Passwords {
         }
     }
 
-    /// Como `new`, com log para o app surfar os avisos na tela.
-    pub fn with_log(log: impl Fn(&str) + Send + Sync + 'static) -> Self {
-        Self {
-            stores: default_stores(),
-            log: Box::new(log),
-            last_error: None,
-        }
-    }
-
     /// Armazenamentos explicitos (testes com fakes).
+    #[cfg(test)]
     pub fn with_stores(
         stores: Vec<Arc<dyn Store>>,
         log: impl Fn(&str) + Send + Sync + 'static,

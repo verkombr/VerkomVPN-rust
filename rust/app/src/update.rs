@@ -23,7 +23,10 @@
 //! - cancelar a senha do pkexec (126/127) ou o UAC nao quebra o app.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(not(windows))]
+use std::sync::atomic::AtomicUsize;
+#[cfg(any(not(windows), test))]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -40,8 +43,10 @@ pub fn url_ok(url: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateOutcome {
     /// `apt-get` concluiu: o app oferece reiniciar.
+    #[cfg_attr(windows, allow(dead_code))]
     Installed,
     /// pkexec 126/127: o usuario cancelou o prompt de senha.
+    #[cfg_attr(windows, allow(dead_code))]
     Cancelled,
     /// Windows: o instalador abriu (UAC aceito). Ele fecha o app,
     /// atualiza e reabre o app (Python: `QTimer.singleShot(1500, app.quit)`).
@@ -123,12 +128,14 @@ impl core_updates::Fetcher for Http {
 
 /// Sequencia de pastas de atualizacao (a app e' de instancia unica: o
 /// pid + contador ja' garantem nome novo a cada tentativa).
+#[cfg(not(windows))]
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
 /// Pasta nova, so' do usuario (0700), por atualizacao:
 /// `<XDG_CACHE_HOME|~/.cache>/verkomvpn/update-<pid>-<n>` (Python usava
 /// a pasta compartilhada `~/.cache/verkomvpn`; o desvio para pasta
 /// privada e' pedido explicito do usuario).
+#[cfg(not(windows))]
 pub fn update_dir() -> PathBuf {
     let cache = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
@@ -256,12 +263,14 @@ pub fn download_and_install(
 /// so' quando o app roda sem o helper (codigo-fonte): a janela mostra
 /// onde baixar, mas a instalacao nao acontece. Erros sao ignorados
 /// (sem display, sem `xdg-open` etc.) — o Python tambem ignora.
+#[cfg(not(windows))]
 pub fn open_page(url: &str) {
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
 /// `pkexec apt-get install -y <caminho absoluto do .deb>` — argumentos
 /// fixos, nada de texto do usuario.
+#[cfg(not(windows))]
 pub fn run_pkexec_install(path: &Path) -> UpdateOutcome {
     let out = match std::process::Command::new("pkexec")
         .args(["apt-get", "install", "-y"])
@@ -281,6 +290,7 @@ pub fn run_pkexec_install(path: &Path) -> UpdateOutcome {
 }
 
 /// Python: `(r.stderr or r.stdout).strip().splitlines()[-1:] or ["cancelado"]`
+#[cfg(any(not(windows), test))]
 fn last_line(stderr: &[u8], stdout: &[u8]) -> String {
     let src = if !stderr.is_empty() { stderr } else { stdout };
     String::from_utf8_lossy(src)

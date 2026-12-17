@@ -211,8 +211,8 @@ impl verkomvpn_core::session::Backend for Win {
             // (o pipe fica ocupado por um instante entre sessoes) e dono
             // SYSTEM exigido ANTES de qualquer byte (regra 6).
             use verkomvpn_service::pipe;
-            let conn = pipe::connect_client(3000, 5, true)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            let conn =
+                pipe::connect_client(3000, 5, true).map_err(|e| io::Error::other(e.to_string()))?;
             Ok(start_with(
                 WinConn(conn),
                 events,

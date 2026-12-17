@@ -272,7 +272,7 @@ mod pipe {
     }
 
     fn io_err(e: &windows::core::Error) -> io::Error {
-        io::Error::new(io::ErrorKind::Other, e.to_string())
+        io::Error::other(e.to_string())
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -323,8 +323,10 @@ mod pipe {
             Ok(e) => e,
             Err(_) => return,
         };
-        let mut ov = OVERLAPPED::default();
-        ov.hEvent = ev;
+        let mut ov = OVERLAPPED {
+            hEvent: ev,
+            ..Default::default()
+        };
         let pendente = matches!(
             unsafe { WriteFile(h, Some(&[b]), None, Some(&mut ov)) },
             Err(e) if win32_code(&e) == ERROR_IO_PENDING
@@ -378,24 +380,19 @@ mod pipe {
         let thread = std::thread::Builder::new()
             .name("verkomvpn-single-instance".into())
             .spawn(move || {
-                loop {
-                    match wait_client(pipe.get(), ev.get()) {
-                        Ok(true) => {
-                            // responde o "ping" (o is_running le' esse byte)
-                            write_byte(pipe.get(), 1);
-                            disconnect_client(pipe.get());
-                            on_second();
-                        }
-                        // false = parando (o stop_event foi setado em stop)
-                        Ok(false) | Err(_) => break,
-                    }
+                // false = parando (o stop_event foi setado em stop)
+                while let Ok(true) = wait_client(pipe.get(), ev.get()) {
+                    // responde o "ping" (o is_running le' esse byte)
+                    write_byte(pipe.get(), 1);
+                    disconnect_client(pipe.get());
+                    on_second();
                 }
                 unsafe {
                     let _ = CloseHandle(pipe.get());
                     let _ = CloseHandle(ev.get());
                 }
             })
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| io::Error::other(e.to_string()))?;
         Ok(super::Acceptor {
             stop,
             thread: std::sync::Mutex::new(Some(thread)),

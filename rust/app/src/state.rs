@@ -1849,6 +1849,9 @@ mod tests {
         assert!(st.pending_show);
     }
 
+    /// So' no Linux: no Windows o OpenConnect vai junto com o app e o
+    /// openfortivpn nao existe (`backend::engine_installed`).
+    #[cfg(not(windows))]
     #[test]
     fn engine_gate_uses_real_check_when_not_overridden() {
         let tmp = tempfile::tempdir().unwrap();
