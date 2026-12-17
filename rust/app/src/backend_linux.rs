@@ -610,4 +610,49 @@ sys.stdin.readline()
         let e = handle.write("x").unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::NotConnected);
     }
+
+    fn open_fds() -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .count()
+    }
+
+    /// Regressao do bug de dono do master (3e-1): o master do pty tem que
+    /// ser fechado EXATAMENTE UMA vez — no `Drop` do handle (o reader usa
+    /// `BorrowedFd`, que nao fecha). Se cada conexao vazar um descritor,
+    /// o app chega em `EMFILE` apos umas centenas de conexoes.
+    #[test]
+    fn fifty_sessions_do_not_leak_fds() {
+        if !need_python() {
+            return;
+        }
+        let base = open_fds();
+        for _ in 0..50 {
+            let (etx, erx) = std::sync::mpsc::channel::<i64>();
+            let handle = Pty
+                .start_cmd(
+                    vec!["python3".into(), "-c".into(), FAKE_IMMEDIATE.into()],
+                    |_t| {},
+                    move |c| {
+                        let _ = etx.send(c);
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                erx.recv_timeout(Duration::from_secs(10)).unwrap(),
+                0,
+                "cliente falso deveria sair de 0"
+            );
+            drop(handle); // fecha o master aqui — uma unica vez
+        }
+        // margem: outros testes rodam em paralelo no mesmo processo e podem
+        // ter um pty aberto por um instante; o que o teste proibe e crescer
+        // a cada sessao (50 vazamentos nao cabem em 8)
+        let after = open_fds();
+        assert!(
+            after <= base + 8,
+            "vazamento de fd: {base} na base, {after} apos 50 sessoes"
+        );
+    }
 }
