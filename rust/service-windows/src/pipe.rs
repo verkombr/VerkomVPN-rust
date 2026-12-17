@@ -437,8 +437,23 @@ mod imp {
             Err(io::Error::other("ConvertSidToStringSidW falhou"))
         };
         eprintln!("[dbg] owner_sid: to_string fim");
+        // Sanea os ponteiros ANTES de liberar: `ch0` e' o 'S' (0x53) da
+        // string e `rev` e' o byte 0 do SID (1). Se estivesse corrompido,
+        // ja' aparecer aqui.
+        let sid_text = resultado.as_deref().unwrap_or_default();
+        let (ch0, rev) = unsafe { (*psz.0, *(dono.0 as *const u8)) };
+        eprintln!(
+            "[dbg] owner_sid: localfree psz={p:#x} ch0={ch0:#04x} sid={sid_text}",
+            p = psz.0 as usize
+        );
         unsafe {
             LocalFree(HLOCAL(psz.0 as *mut std::ffi::c_void));
+        }
+        eprintln!(
+            "[dbg] owner_sid: freesid dono={d:#x} rev={rev}",
+            d = dono.0 as usize
+        );
+        unsafe {
             dono.free(); // FreeSid
         }
         eprintln!("[dbg] owner_sid: liberado");
