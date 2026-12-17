@@ -52,6 +52,35 @@ jobs:
         working-directory: rust
         run: cargo test --workspace
 
+  # Clippy e testes compilados para Windows: o codigo `cfg(windows)` (pipe,
+  # servico, Gerenciador de Credenciais, DPAPI) nao passa por eles no Linux.
+  # Job separado para nao impedir o e2e do servico de rodar.
+  windows-lint:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Baixar o codigo
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: eval "$CHECKOUT"
+      - name: Rust (stable, MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          target: x86_64-pc-windows-msvc
+          components: clippy
+      - name: Clippy (Windows)
+        working-directory: rust
+        run: cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+      - name: Testes (Windows)
+        if: always()
+        working-directory: rust
+        run: cargo test --workspace --target x86_64-pc-windows-msvc
+
   windows:
     runs-on: windows-latest
     permissions:
