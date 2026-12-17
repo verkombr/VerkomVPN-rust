@@ -14,6 +14,9 @@ mod backend;
 #[cfg(not(windows))]
 mod backend_linux;
 mod loop_;
+// chaveiro do Linux; no Windows a fachada `pw` delega ao `winsecrets`
+mod pw;
+#[cfg(not(windows))]
 mod secrets;
 mod single_instance;
 mod state;

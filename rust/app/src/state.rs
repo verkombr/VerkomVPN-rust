@@ -17,7 +17,7 @@ use verkomvpn_core::{engine_label, PROBE_TIMEOUT};
 
 use crate::backend;
 use crate::loop_::Loop as UiLoop;
-use crate::secrets::Passwords;
+use crate::pw::{keyring_available, Passwords};
 
 /// Resposta de aceito/recusou a uma pergunta de certificado.
 pub type CertAnswer = Box<dyn FnOnce(bool) + Send>;
@@ -490,14 +490,14 @@ impl AppState {
             let _ = config.save(); // cria o arquivo 0600 na primeira execucao
         }
         let status = format!("{} conexoes.", config.profiles().len());
-        let keyring = crate::secrets::keyring_available();
+        let keyring = keyring_available();
         Self {
             loop_: UiLoop::new(),
             theme_choice: crate::theme::Choice::from_config(
                 config.data.get("theme").and_then(|v| v.as_str()),
             ),
             config,
-            pwds: Passwords,
+            pwds: Passwords::new(),
             session: None,
             token: None,
             cert: None,
@@ -542,7 +542,7 @@ impl AppState {
                 config.data.get("theme").and_then(|v| v.as_str()),
             ),
             config,
-            pwds: Passwords,
+            pwds: Passwords::new(),
             session: None,
             token: None,
             cert: None,
@@ -1007,9 +1007,29 @@ impl AppState {
             p["persistent"] = serde_json::Value::Bool(persistent);
         }
         self.config.data["last"] = serde_json::Value::String(name.to_string());
+        // Python `save_password(name, pw, quiet=True)`: avisa e segue a conexao
         if remember && !self.pwds.set(name, pw) {
+            #[cfg(not(windows))]
             self.log
                 .push("Chaveiro indisponível: a senha não foi guardada.".into());
+            #[cfg(windows)]
+            {
+                let e = self.pwds.last_error().unwrap_or_default();
+                self.log
+                    .push(format!("Não foi possível salvar a senha de “{name}”: {e}"));
+            }
+        }
+        #[cfg(windows)]
+        if remember {
+            // Python: "guardada em {where}" quando nao foi o CredMan
+            if let Some(where_) = self
+                .pwds
+                .last_where()
+                .filter(|w| w != "Gerenciador de Credenciais")
+            {
+                self.log
+                    .push(format!("Senha de “{name}” guardada em {where_}."));
+            }
         }
         self.config.save().map_err(|e| e.to_string())?;
 
@@ -1317,12 +1337,41 @@ impl AppState {
         }
         self.config.profiles_mut().insert(new_name.clone(), p);
         let _ = self.config.save(); // Python: `config.save()` sem tratamento
-                                    // "em branco: perguntar ao conectar" — vazio apaga a guardada
-        self.pwds.set(&new_name, &e.pw);
         self.editor = None;
         self.selected = Some(new_name.clone());
         // Python `_reload_list(new_name)`: a lista reflete e o cartao espelha
         self.select_profile(&new_name);
+        // Python: `save_password(new, pw)` por ultimo (o status "salva."
+        // nao pode ser apagado pelo reload) — em branco apaga a guardada
+        #[cfg(not(windows))]
+        {
+            self.pwds.set(&new_name, &e.pw);
+        }
+        #[cfg(windows)]
+        {
+            if self.pwds.set(&new_name, &e.pw) {
+                if !e.pw.is_empty() {
+                    self.status = format!("Senha de “{new_name}” salva.");
+                }
+                if let Some(where_) = self
+                    .pwds
+                    .last_where()
+                    .filter(|w| w != "Gerenciador de Credenciais")
+                {
+                    self.log
+                        .push(format!("Senha de “{new_name}” guardada em {where_}."));
+                }
+            } else {
+                let e_ = self.pwds.last_error().unwrap_or_default();
+                self.log.push(format!(
+                    "Não foi possível salvar a senha de “{new_name}”: {e_}"
+                ));
+                self.status =
+                    "A conexão funciona normalmente, mas a senha será pedida de novo.".into();
+            }
+            // Python linha 794: o campo reflete o que ficou guardado
+            self.pw_field = self.pwds.get(&new_name, &user).unwrap_or_default();
+        }
     }
 
     /// A paleta escura vale? (preferencia do usuario x modo do sistema).

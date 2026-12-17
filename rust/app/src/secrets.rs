@@ -61,6 +61,13 @@ pub fn keyring_available() -> bool {
 pub struct Passwords;
 
 impl Passwords {
+    /// Construtor unico (o clippy nao aceita `unit::default()`; no
+    /// Windows a fachada `pw` tambem expoe `new()`, entao a UI usa a
+    /// mesma chamada nas duas plataformas).
+    pub fn new() -> Self {
+        Self
+    }
+
     /// Busca a senha: esquema atual primeiro; senao, o antigo (por usuario).
     pub fn get(&self, profile: &str, user: &str) -> Option<String> {
         if !available() {

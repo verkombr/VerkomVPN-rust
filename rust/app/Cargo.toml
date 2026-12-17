@@ -10,15 +10,17 @@ verkomvpn-core = { path = "../core" }
 serde_json.workspace = true
 iced.workspace = true
 ksni.workspace = true
-secret-service.workspace = true
 rfd.workspace = true
 ureq.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 rustls-native-certs.workspace = true
-# so' no Linux: o nix nao existe no Windows (pty, sudo/su, uid)
+# so' no Linux: o nix nao existe no Windows (pty, sudo/su, uid) e o
+# chaveiro usa D-Bus (`secret-service`) — no Windows a fachada `pw`
+# delega ao `winsecrets` (CredMan/DPAPI)
 [target.'cfg(not(windows))'.dependencies]
 nix.workspace = true
+secret-service.workspace = true
 
 # so' no Windows (ShellExecuteW da atualizacao; -D warnings acusaria
 # dependencia inutil em qualquer outro target)
