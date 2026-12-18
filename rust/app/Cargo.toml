@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 description = "Interface do VerkomVPN (janela + bandeja) no Linux"
 
+[features]
+# Versao de teste lado a lado com a versao Python: outro nome, outra pasta de
+# config (copiada da Python na primeira vez), outra instancia unica e sem
+# atualizacao automatica. Usa o helper e os icones do pacote `verkomvpn`.
+teste = ["verkomvpn-core/teste"]
+
 [dependencies]
 verkomvpn-core = { path = "../core" }
 serde_json.workspace = true

@@ -241,6 +241,33 @@ jobs:
             }
           }
 
+  # Pacote da versao de teste (lado a lado com a versao Python): artefato
+  # verkomvpn-rust-teste-deb. Ver packaging/linux/build-deb-teste.sh.
+  deb-teste:
+    needs: linux
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Baixar o codigo
+        env:
+          TOKEN: ${{ github.token }}
+        run: eval "$CHECKOUT"
+      - name: Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+      - name: Dependencias de compilacao
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends pkg-config libgtk-4-dev \
+            libglib2.0-dev libcairo2-dev libpango1.0-dev >/dev/null
+      - name: Gerar o .deb de teste
+        run: bash packaging/linux/build-deb-teste.sh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: verkomvpn-rust-teste-deb
+          path: dist/verkomvpn-rust-teste_*.deb
+          if-no-files-found: error
+
   # Capturas da janela do app Rust nos dois temas (desconectado, conectado,
   # editor), para comparar com as da versao Python antes da troca.
   # ICED_BACKEND=tiny-skia: desenho por software, igual em qualquer maquina.

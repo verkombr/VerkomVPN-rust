@@ -8,9 +8,23 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// Nome do app (tambem usado no rotulo do chaveiro e no autostart).
+#[cfg(not(feature = "teste"))]
 pub const APP_NAME: &str = "VerkomVPN";
+#[cfg(feature = "teste")]
+pub const APP_NAME: &str = "VerkomVPN Rust (teste)";
 /// Identidade unica (arquivo do autostart, icones, "sobre").
+#[cfg(not(feature = "teste"))]
 pub const APP_ID: &str = "br.verkom.VerkomVPN";
+#[cfg(feature = "teste")]
+pub const APP_ID: &str = "br.verkom.VerkomVPNRust";
+
+/// Executavel (a versao de teste convive com a normal).
+#[cfg(not(feature = "teste"))]
+pub const BIN: &str = "verkomvpn";
+#[cfg(feature = "teste")]
+pub const BIN: &str = "verkomvpn-rust";
+/// Icone do sistema (a versao de teste usa o do pacote `verkomvpn`).
+pub const ICON: &str = "br.verkom.VerkomVPN";
 
 /// Conteudo exato do arquivo (paridade com o Python).
 pub fn desktop_content() -> String {
@@ -18,8 +32,8 @@ pub fn desktop_content() -> String {
         "[Desktop Entry]\n\
          Type=Application\n\
          Name={APP_NAME}\n\
-         Exec=verkomvpn --hidden\n\
-         Icon={APP_ID}\n\
+         Exec={BIN} --hidden\n\
+         Icon={ICON}\n\
          Terminal=false\n\
          X-GNOME-Autostart-enabled=true\n"
     )

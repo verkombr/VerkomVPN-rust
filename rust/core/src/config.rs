@@ -38,7 +38,11 @@ pub fn config_dir() -> PathBuf {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
         };
-        PathBuf::from(base).join("VerkomVPN")
+        PathBuf::from(base).join(if cfg!(feature = "teste") {
+            "VerkomVPN-Rust-Teste"
+        } else {
+            "VerkomVPN"
+        })
     }
     #[cfg(target_os = "macos")]
     {
@@ -55,22 +59,40 @@ pub fn config_dir() -> PathBuf {
                 .to_string_lossy()
                 .into_owned()
         });
-        Path::new(&base).join("verkomvpn")
+        Path::new(&base).join(if cfg!(feature = "teste") {
+            "verkomvpn-rust-teste"
+        } else {
+            "verkomvpn"
+        })
     }
+}
+
+/// Pasta da versao normal (a versao de teste copia a config de la).
+fn product_config_dir() -> PathBuf {
+    let teste = config_dir();
+    let name = teste.file_name().map(|n| n.to_string_lossy().into_owned());
+    let real = match name.as_deref() {
+        Some("VerkomVPN-Rust-Teste") => "VerkomVPN",
+        _ => "verkomvpn",
+    };
+    teste.with_file_name(real)
 }
 
 /// Configuracao da versao pre-1.0 (migrada na primeira leitura).
 pub fn legacy_config_dirs() -> Vec<PathBuf> {
+    // versao de teste: primeiro a config da versao normal (copiada, nunca movida)
+    let teste: Vec<PathBuf> = if cfg!(feature = "teste") {
+        vec![product_config_dir()]
+    } else {
+        Vec::new()
+    };
     #[cfg(not(target_os = "windows"))]
-    {
-        vec![home_dir()
-            .map(|p| p.join(".config/vpn-verkom"))
-            .unwrap_or_default()]
-    }
+    let antiga = vec![home_dir()
+        .map(|p| p.join(".config/vpn-verkom"))
+        .unwrap_or_default()];
     #[cfg(target_os = "windows")]
-    {
-        vec![]
-    }
+    let antiga: Vec<PathBuf> = Vec::new();
+    teste.into_iter().chain(antiga).collect()
 }
 
 /// config.json: conexoes, certificados fixados e preferencias.
@@ -272,6 +294,41 @@ impl Config {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// Versao de teste: comeca com uma COPIA da config da versao Python e
+    /// nunca mexe no arquivo dela.
+    #[cfg(all(feature = "teste", not(target_os = "windows")))]
+    #[test]
+    fn teste_copies_the_python_config_and_never_touches_it() {
+        let d = tmpdir();
+        std::env::set_var("XDG_CONFIG_HOME", d.path());
+        let real = d.path().join("verkomvpn");
+        fs::create_dir_all(&real).unwrap();
+        let original = r#"{"profiles": {"C": {"gateways": ["a.exemplo.com:443"]}}, "certs": {"a.exemplo.com:443": "ab"}}"#;
+        fs::write(real.join("config.json"), original).unwrap();
+
+        let dir = config_dir();
+        assert_eq!(dir, d.path().join("verkomvpn-rust-teste"));
+        let mut c = Config::new_with_legacy(dir.join("config.json"), legacy_config_dirs());
+        c.load();
+        assert!(c.profiles().contains_key("C"), "nao copiou as conexoes");
+        assert_eq!(
+            c.certs().get("a.exemplo.com:443").and_then(Value::as_str),
+            Some("ab")
+        );
+        c.data
+            .as_object_mut()
+            .unwrap()
+            .insert("theme".into(), "dark".into());
+        c.record_cert("b.exemplo.com:443", "cd").unwrap();
+
+        assert_eq!(
+            fs::read_to_string(real.join("config.json")).unwrap(),
+            original,
+            "a config da versao Python foi alterada"
+        );
+        assert!(dir.join("config.json").exists());
+    }
 
     /// O app e a sessao tem cada um a sua copia: a copia antiga do app nao
     /// pode apagar o certificado que a sessao fixou, e a sessao nao pode

@@ -108,7 +108,12 @@ mod unix {
             _ => std::env::temp_dir(),
         };
         let uid = nix::unistd::getuid().as_raw();
-        base.join(format!("verkomvpn-{uid}.sock"))
+        let prefix = if cfg!(feature = "teste") {
+            "verkomvpn-rust-teste"
+        } else {
+            "verkomvpn"
+        };
+        base.join(format!("{prefix}-{uid}.sock"))
     }
 
     /// Ja' existe uma instancia rodando? (connect num socket com listener
@@ -285,7 +290,11 @@ mod pipe {
             .ok()
             .filter(|u| !u.is_empty())
             .unwrap_or_default();
-        format!("VerkomVPN-{user}")
+        if cfg!(feature = "teste") {
+            format!("VerkomVPN-Rust-Teste-{user}")
+        } else {
+            format!("VerkomVPN-{user}")
+        }
     }
 
     /// Ja' existe uma instancia rodando? (connecta e le' o byte que o

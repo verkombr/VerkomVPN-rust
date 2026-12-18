@@ -17,3 +17,8 @@ rustc_version.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[features]
+# Versao de teste (`verkomvpn-rust`): pasta de config propria, que comeca
+# com uma COPIA da config da versao Python (nunca altera o arquivo dela).
+teste = []

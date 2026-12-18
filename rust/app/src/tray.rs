@@ -71,9 +71,16 @@ pub fn spawn(loop_: Arc<UiLoop>) -> Result<Tray, ksni::Error> {
     Ok(Tray { handle, data })
 }
 
+/// Pasta dos icones de estado instalada pelo pacote `verkomvpn`.
+pub const ICON_DIR: &str = "/usr/share/verkomvpn/icons";
+
 impl ksni::Tray for State {
     fn id(&self) -> String {
-        "verkomvpn".into()
+        if cfg!(feature = "teste") {
+            "verkomvpn-rust-teste".into()
+        } else {
+            "verkomvpn".into()
+        }
     }
 
     fn title(&self) -> String {
@@ -82,6 +89,12 @@ impl ksni::Tray for State {
 
     fn icon_name(&self) -> String {
         self.data.lock().unwrap().icon.clone()
+    }
+
+    /// Onde estao os icones `verkomvpn-on/off/busy` (Python `IconThemePath`):
+    /// ficam fora do tema padrao, entao a barra superior precisa da pasta.
+    fn icon_theme_path(&self) -> String {
+        ICON_DIR.to_string()
     }
 
     fn tool_tip(&self) -> ToolTip {

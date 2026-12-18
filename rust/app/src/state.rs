@@ -1497,6 +1497,13 @@ impl AppState {
     /// Com `check_updates` desligado a verificacao automatica nao consulta
     /// o GitHub — so' a manual (`manual=true`) vai (spec, item 7).
     pub fn start_check(&mut self, manual: bool) {
+        // versao de teste: nunca se atualiza (instalaria a versao normal)
+        if cfg!(feature = "teste") {
+            if manual {
+                self.status = "Atualizações desativadas na versão de teste.".into();
+            }
+            return;
+        }
         if !manual && !self.pref_bool("check_updates") {
             return;
         }
