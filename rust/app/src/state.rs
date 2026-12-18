@@ -150,6 +150,8 @@ pub enum Message {
     /// Menu ☰ do cabecalho: abrir/fechar (Python `MenuButton`).
     MenuToggled,
     /// Menu ☰: item do submenu "Tema" (system/light/dark).
+    /// `--screenshots`: passo do roteiro ou captura pronta.
+    Shots(crate::shots::Event),
     MenuTheme(String),
     /// Menu ☰: item do submenu "Motor padrão" (global; o proprio do
     /// perfil continua valendo para ele).
@@ -253,6 +255,7 @@ impl fmt::Debug for Message {
             Message::EditorCancel => f.write_str("EditorCancel"),
             Message::MenuToggled => f.write_str("MenuToggled"),
             Message::MenuTheme(t) => f.debug_tuple("MenuTheme").field(t).finish(),
+            Message::Shots(e) => f.debug_tuple("Shots").field(e).finish(),
             Message::MenuDefaultEngine(e) => f.debug_tuple("MenuDefaultEngine").field(e).finish(),
             Message::MenuAutostart(v) => f.debug_tuple("MenuAutostart").field(v).finish(),
             Message::MenuHideOnConnect(v) => f.debug_tuple("MenuHideOnConnect").field(v).finish(),
@@ -532,8 +535,7 @@ impl AppState {
         }
     }
 
-    /// Estado com config controlada (testes).
-    #[cfg(test)]
+    /// Estado com config controlada (testes e `--screenshots`).
     pub fn with_config(config: Config) -> Self {
         let status = format!("{} conexoes.", config.profiles().len());
         Self {
@@ -683,6 +685,8 @@ impl AppState {
             // resto da tela so' existe com o menu aberto: abrir->fechar).
             Message::MenuToggled => self.menu_open = !self.menu_open,
             // Cada acao fecha o menu (Python: acao ativa e o dropdown cai).
+            // `--screenshots`: tratado no update do main, nunca chega aqui
+            Message::Shots(_) => {}
             Message::MenuTheme(v) => {
                 self.menu_open = false;
                 self.menu_theme(&v);

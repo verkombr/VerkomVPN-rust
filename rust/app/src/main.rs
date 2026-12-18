@@ -20,6 +20,7 @@ mod e2e_windows;
 mod pw;
 #[cfg(not(windows))]
 mod secrets;
+mod shots;
 mod single_instance;
 mod state;
 mod theme;
@@ -46,6 +47,18 @@ fn main() -> iced::Result {
     }
     // `--hidden` inicia sem mostrar a janela (autostart); a bandeja cuida do resto
     let hidden = std::env::args().skip(1).any(|a| a == "--hidden");
+    // `--screenshots DIR` (CI): conexoes de exemplo, fotos nos dois temas e sai
+    if let Some(dir) = shots::requested() {
+        return iced::application(move || shots::boot(dir.clone()), update, view)
+            .window(window::Settings {
+                size: Size::new(480.0, 740.0),
+                ..window::Settings::default()
+            })
+            .theme(|state: &AppState| Some(theme::iced_theme(state.dark())))
+            .style(|state, _| theme::iced_style(state.dark()))
+            .subscription(subscription)
+            .run();
+    }
     iced::application(boot, update, view)
         .window(window::Settings {
             size: Size::new(480.0, 740.0),
@@ -83,6 +96,9 @@ fn boot() -> (AppState, Task<Message>) {
 
 /// Ciclo: fila/timers da sessao e, em seguida, as mensagens da janela.
 fn update(state: &mut AppState, message: Message) -> Task<Message> {
+    if let Message::Shots(ev) = message {
+        return shots::handle(state, ev);
+    }
     // o pedido de fechar chega ANTES do pump: fechar = esconder na bandeja
     let hide_on_close = match &message {
         Message::WindowEvent(id, window::Event::CloseRequested) => Some(*id),

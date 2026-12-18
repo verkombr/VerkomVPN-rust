@@ -241,12 +241,10 @@ jobs:
             }
           }
 
-  # Capturas da janela nos dois temas — RUST-PORT.md §7, item 4: entram quando
-  # a interface estiver completa. Os jobs ja estao prontos; falta ligar o
-  # app com a flag de capturas do Rust (equivalente do --screenshots do Python)
-  # e enviar com actions/upload-artifact@v6.
+  # Capturas da janela do app Rust nos dois temas (desconectado, conectado,
+  # editor), para comparar com as da versao Python antes da troca.
+  # ICED_BACKEND=tiny-skia: desenho por software, igual em qualquer maquina.
   captures-linux:
-    if: false
     needs: linux
     runs-on: ubuntu-latest
     permissions:
@@ -262,14 +260,26 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends pkg-config libgtk-4-dev \
+            libglib2.0-dev libcairo2-dev libpango1.0-dev libxkbcommon-x11-0 \
             xvfb xauth fonts-dejavu-core fonts-cantarell adwaita-icon-theme >/dev/null
-      # TODO(3f):
-      #   timeout 120 xvfb-run -a -s "-screen 0 1280x1024x24" \
-      #     cargo run -p verkomvpn-app -- --screenshots "$GITHUB_WORKSPACE/shots"
-      #   e depois: actions/upload-artifact@v6  (name: screenshots-rust-linux)
+      - name: Compilar o app
+        working-directory: rust
+        run: cargo build --release -p verkomvpn-app
+      - name: Capturas
+        env:
+          ICED_BACKEND: tiny-skia
+        run: |
+          export HOME="$(mktemp -d)"
+          timeout 180 xvfb-run -a -s "-screen 0 1280x1024x24" \
+            rust/target/release/verkomvpn-app --screenshots "$GITHUB_WORKSPACE/shots"
+          ls -l shots
+      - uses: actions/upload-artifact@v6
+        with:
+          name: screenshots-rust-linux
+          path: shots/*.png
+          if-no-files-found: error
 
   captures-windows:
-    if: false
     needs: windows
     runs-on: windows-latest
     permissions:
@@ -287,7 +297,22 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           target: x86_64-pc-windows-msvc
-      # TODO(3f): build --release do app e, com a interface pronta:
-      #   $env:VERKOMVPN_SCREENSHOTS = "dist\screenshots"
-      #   & "build\windows\stage\VerkomVPN.exe" --screenshots-equivalente-rust
-      #   e depois: actions/upload-artifact@v6  (name: screenshots-rust-windows)
+      - name: Compilar o app
+        working-directory: rust
+        run: cargo build --release --target x86_64-pc-windows-msvc -p verkomvpn-app
+      - name: Capturas
+        env:
+          ICED_BACKEND: tiny-skia
+        run: |
+          $env:APPDATA = Join-Path $env:RUNNER_TEMP "appdata"
+          New-Item -ItemType Directory -Force $env:APPDATA | Out-Null
+          $p = Start-Process "rust\target\x86_64-pc-windows-msvc\release\verkomvpn-app.exe" `
+            -ArgumentList "--screenshots", "$env:GITHUB_WORKSPACE\shots" -PassThru
+          if (-not $p.WaitForExit(180000)) { $p.Kill(); throw "o app nao terminou as capturas em 3 minutos" }
+          if ($p.ExitCode -ne 0) { throw "capturas falharam (codigo $($p.ExitCode))" }
+          Get-ChildItem shots
+      - uses: actions/upload-artifact@v6
+        with:
+          name: screenshots-rust-windows
+          path: shots/*.png
+          if-no-files-found: error
