@@ -50,27 +50,63 @@ fn main() -> iced::Result {
     // `--screenshots DIR` (CI): conexoes de exemplo, fotos nos dois temas e sai
     if let Some(dir) = shots::requested() {
         return iced::application(move || shots::boot(dir.clone()), update, view)
-            .window(window::Settings {
-                size: Size::new(480.0, 740.0),
-                ..window::Settings::default()
-            })
+            .title(|_: &AppState| autostart::APP_NAME.to_string())
+            .window(window_settings())
             .theme(|state: &AppState| Some(theme::iced_theme(state.dark())))
             .style(|state, _| theme::iced_style(state.dark()))
             .subscription(subscription)
             .run();
     }
-    iced::application(boot, update, view)
-        .window(window::Settings {
-            size: Size::new(480.0, 740.0),
-            visible: !hidden,
-            ..window::Settings::default()
-        })
-        // fechar a janela = esconder na bandeja (o pedido chega no update)
-        .exit_on_close_request(false)
-        .theme(|state: &AppState| Some(theme::iced_theme(state.dark())))
+    // `daemon`: o app continua rodando sem janela (na bandeja). Fechar a
+    // janela a FECHA de verdade e "Mostrar" abre outra: esconder nao funciona
+    // no Wayland (o winit ignora o pedido e o X parecia nao fazer nada).
+    iced::daemon(move || boot(hidden), update, view_window)
+        .title(|_: &AppState, _id| autostart::APP_NAME.to_string())
+        .theme(|state: &AppState, _id| Some(theme::iced_theme(state.dark())))
         .style(|state, _| theme::iced_style(state.dark()))
         .subscription(subscription)
         .run()
+}
+
+/// `view` do daemon (uma janela so: a principal).
+fn view_window(state: &AppState, _id: window::Id) -> Element<'_, Message> {
+    view(state)
+}
+
+/// A janela principal (o pedido de fechar chega no `update`).
+fn window_settings() -> window::Settings {
+    window::Settings {
+        size: Size::new(480.0, 740.0),
+        min_size: Some(Size::new(400.0, 560.0)),
+        exit_on_close_request: false,
+        ..window::Settings::default()
+    }
+}
+
+/// Abre a janela principal (ou traz para frente, se ja estiver aberta).
+fn show_window(state: &mut AppState) -> Task<Message> {
+    match state.window {
+        Some(id) => Task::batch([
+            window::set_mode(id, window::Mode::Windowed),
+            window::gain_focus(id),
+        ]),
+        None => {
+            let (id, open) = window::open(window_settings());
+            state.window = Some(id);
+            open.map(Message::WindowOpened)
+        }
+    }
+}
+
+/// Fecha a janela principal; o app segue na bandeja. Sem bandeja nao haveria
+/// como abrir de novo: entao encerra o app.
+fn close_window(state: &mut AppState, id: window::Id) -> Task<Message> {
+    if state.tray.is_none() {
+        state.teardown();
+        return iced::exit();
+    }
+    state.window = None;
+    window::close(id)
 }
 
 /// Estado inicial + o modo do sistema (a opcao "Sistema" parte do real).
@@ -78,7 +114,7 @@ fn main() -> iced::Result {
 /// sobe a bandeja — se o D-Bus nao aceitar, `tray` fica `None` e o app
 /// segue sem ela (nao ha como "Mostrar" a janela: sem bandeja, fechar a
 /// janela encerra, como o `exit_on_close_request`).
-fn boot() -> (AppState, Task<Message>) {
+fn boot(hidden: bool) -> (AppState, Task<Message>) {
     let mut state = AppState::new();
     single_instance::acquire(state.loop_.clone());
     state.tray = tray::spawn(state.loop_.clone()).ok();
@@ -91,7 +127,14 @@ fn boot() -> (AppState, Task<Message>) {
         5,
         Box::new(move || loop_.post_message(Message::UpdateCheckTimer)),
     );
-    (state, iced::system::theme().map(Message::SystemTheme))
+    let theme = iced::system::theme().map(Message::SystemTheme);
+    // `--hidden` (autostart): so a bandeja; sem bandeja, abre a janela mesmo
+    let open = if hidden && state.tray.is_some() {
+        Task::none()
+    } else {
+        show_window(&mut state)
+    };
+    (state, Task::batch([theme, open]))
 }
 
 /// Ciclo: fila/timers da sessao e, em seguida, as mensagens da janela.
@@ -115,12 +158,12 @@ fn update(state: &mut AppState, message: Message) -> Task<Message> {
         );
     }
     if let Some(id) = hide_on_close {
-        // fechar = esconder na bandeja; mas se "Sair" veio no mesmo
-        // ciclo, o runtime encerra de vez
+        // fechar = fechar a janela (o app segue na bandeja); mas se "Sair"
+        // veio no mesmo ciclo, o runtime encerra de vez
         if state.quitting {
             return iced::exit();
         }
-        return window::set_mode(id, window::Mode::Hidden);
+        return close_window(state, id);
     }
     if state.quitting {
         // "Sair" da bandeja: encerra a janela e o app (runtime::exit
@@ -133,15 +176,20 @@ fn update(state: &mut AppState, message: Message) -> Task<Message> {
         // area de transferencia; o texto ja' esta' redigido pelo core
         return iced::clipboard::write(text);
     }
+    if state.pending_focus_token {
+        // a caixa do token acabou de abrir: o cursor ja vai para o campo
+        state.pending_focus_token = false;
+        return iced::widget::operation::focus(TOKEN_FIELD);
+    }
     if state.pending_hide {
         state.pending_hide = false;
         if let Some(id) = state.window {
-            return window::set_mode(id, window::Mode::Hidden);
+            return close_window(state, id);
         }
     }
     if state.pending_show {
         state.pending_show = false;
-        return state.show_window_task();
+        return show_window(state);
     }
     Task::none()
 }
@@ -404,7 +452,12 @@ fn icon_button<'a>(
         Some(m) => MouseArea::new(el).on_press(m),
         None => MouseArea::new(el), // desativado: sem acao
     };
-    tooltip(el, text(tip).size(12), iced::widget::tooltip::Position::Top).into()
+    tooltip(
+        el,
+        text(tip).size(12),
+        iced::widget::tooltip::Position::Bottom,
+    )
+    .into()
 }
 
 /// Editor de conexao (Python `_edit_profile`): modal que ocupa a
@@ -619,7 +672,7 @@ fn delete_view<'a>(state: &'a AppState, name: &'a str) -> Element<'a, Message> {
                         .width(Length::Fill),
                     space::Space::new().height(10),
                     iced::widget::row![
-                        space::Space::new(),
+                        space::horizontal(),
                         small_button(
                             "Cancelar",
                             pal(dark, "hover"),
@@ -661,16 +714,6 @@ fn delete_view<'a>(state: &'a AppState, name: &'a str) -> Element<'a, Message> {
 fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
     if state.editor.is_some() {
         return editor_view(state);
-    }
-    if let Some(name) = &state.delete_confirm {
-        return delete_view(state, name);
-    }
-    if state.about_open {
-        return about_view(state);
-    }
-    // modal "atualizado" (Python `AlertDialog`): ocupa a janela sozinho
-    if let Some(v) = &state.update_done {
-        return update_done_view(state, v);
     }
     let dark = state.dark();
     let busy = state.session.is_some();
@@ -716,80 +759,6 @@ fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
                 dark,
             ));
         }
-    }
-
-    // menu ☰ (Python: `MenuButton` com 3 secoes). O iced 0.14 nao tem
-    // dropdown proprio: o cartao desce alinhado a direita, sob o botao;
-    // cada acao o fecha e clicar fora tambem (MouseArea no resto da tela)
-    if state.menu_open {
-        // o cartao do menu e o container (o `card` ja' devolve Element)
-        items.push(
-            container(card(menu_column(state), dark))
-                .width(Length::Fixed(280.0))
-                .align_x(Alignment::End)
-                .into(),
-        );
-    }
-
-    // dialogo: certificado mudou (regra 3) — "Cancelar" e o padrao (Python)
-    if let Some(c) = &state.cert {
-        items.push(card(
-            iced::widget::column![
-                text(format!("O certificado de {} mudou", c.key)).size(15),
-                space::Space::new().height(6),
-                text(format!(
-                    "Isso acontece quando o certificado do FortiGate é renovado, mas também pode indicar interceptação.\n\nAnterior: {}\nAtual:     {}",
-                    c.old, c.new
-                ))
-                .size(13)
-                .color(pal(dark, "muted"))
-                .width(Length::Fill),
-                space::Space::new().height(10),
-                iced::widget::row![
-                    space::Space::new(),
-                    small_button("Cancelar", pal(dark, "hover"), pal(dark, "text"), pal(dark, "border"), Message::CertAnswer(false)),
-                    small_button("Confiar e conectar", pal(dark, "brand"), Color::WHITE, pal(dark, "brand"), Message::CertAnswer(true)),
-                ]
-                .spacing(8)
-            ]
-            .spacing(8),
-            dark,
-        ));
-    }
-
-    // dialogo: "Insira o token" (regra 4) — Enter envia, "Cancelar" encerra
-    if let Some(s) = &state.token {
-        items.push(card(
-            iced::widget::column![
-                text(format!("{}\nInsira o token:", s.name())).size(14),
-                space::Space::new().height(6),
-                field(dark, "código", &state.token_field)
-                    .on_input(Message::TokenChanged)
-                    .on_submit(Message::TokenSend)
-                    .padding(8),
-                space::Space::new().height(8),
-                iced::widget::row![
-                    space::Space::new(),
-                    small_button(
-                        "Cancelar",
-                        pal(dark, "hover"),
-                        pal(dark, "text"),
-                        pal(dark, "border"),
-                        Message::TokenCancel
-                    ),
-                    small_button(
-                        "Enviar",
-                        pal(dark, "brand"),
-                        Color::WHITE,
-                        pal(dark, "brand"),
-                        Message::TokenSend
-                    ),
-                ]
-                .spacing(8)
-            ]
-            .spacing(8),
-            dark,
-        ));
     }
 
     // cartao: conexoes (Python: busca + lista; vazio oculta ambos)
@@ -905,19 +874,22 @@ fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
         dark,
     ));
 
-    // log da conexao (Python: expander "Detalhes da conexão (log)", fechado
-    // por padrao: abrir sozinho empurrava a lista e escondia a conexao ativa)
+    // log da conexao: so com "Mostrar logs (depuração)" ligado no menu, e
+    // mesmo assim recolhido (abre com um clique). E' ferramenta de suporte,
+    // nao do usuario final.
     let arrow = if state.log_open { "▾" } else { "▸" };
-    items.push(
-        MouseArea::new(
-            text(format!("{arrow}  Detalhes da conexão (log)"))
-                .size(13)
-                .color(pal(dark, "muted")),
-        )
-        .on_press(Message::LogToggled)
-        .into(),
-    );
-    if state.log_open {
+    if state.show_log() {
+        items.push(
+            MouseArea::new(
+                text(format!("{arrow}  Detalhes da conexão (log)"))
+                    .size(13)
+                    .color(pal(dark, "muted")),
+            )
+            .on_press(Message::LogToggled)
+            .into(),
+        );
+    }
+    if state.show_log() && state.log_open {
         let lines: Vec<Element<'a, Message>> = state
             .log
             .iter()
@@ -953,19 +925,7 @@ fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
         ));
     }
 
-    // menu aberto: o resto da tela fecha ele ao clicar fora (Python: o
-    // `MenuButton` cai no clique fora); o botao clicado continua agindo
-    let mut prefix = items.split_off(0);
-    let rest = prefix.split_off(if state.menu_open { 2 } else { 1 });
-    let rest: Element<'a, Message> = column(rest).spacing(12).into();
-    let rest = if state.menu_open {
-        MouseArea::new(rest).on_press(Message::MenuToggled).into()
-    } else {
-        rest
-    };
-    let mut all = prefix;
-    all.push(rest);
-    container(column(all).spacing(12).padding(iced::Padding {
+    let base: Element<'a, Message> = container(column(items).spacing(12).padding(iced::Padding {
         top: 4.0,
         right: 16.0,
         bottom: 12.0,
@@ -973,6 +933,159 @@ fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
     }))
     .width(Length::Fill)
     .height(Length::Fill)
+    .into();
+    let mut layers = vec![base];
+
+    // menu ☰ suspenso por cima da tela (Python: `MenuButton`); clicar fora fecha
+    if state.menu_open {
+        layers.push(
+            MouseArea::new(
+                container(space::Space::new())
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .on_press(Message::MenuToggled)
+            .into(),
+        );
+        layers.push(
+            container(iced::widget::opaque(
+                container(card(menu_column(state), dark))
+                    .width(Length::Fixed(290.0))
+                    .style(move |_| iced::widget::container::Style {
+                        shadow: iced::Shadow {
+                            color: Color::from_rgba(0.0, 0.0, 0.0, 0.25),
+                            offset: iced::Vector::new(0.0, 4.0),
+                            blur_radius: 16.0,
+                        },
+                        border: border::rounded(10),
+                        ..Default::default()
+                    }),
+            ))
+            .width(Length::Fill)
+            .align_x(Alignment::End)
+            .padding(iced::Padding {
+                top: 44.0,
+                right: 16.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+            .into(),
+        );
+    }
+
+    // dialogos por cima da tela, com o fundo escurecido (Python: dialogos
+    // modais): certificado mudou, token, excluir, sobre, atualizado
+    let dialog: Option<Element<'a, Message>> = if let Some(c) = &state.cert {
+        Some(dialog_card(cert_dialog(state, c), dark))
+    } else if let Some(s) = &state.token {
+        Some(dialog_card(token_dialog(state, s), dark))
+    } else if let Some(name) = &state.delete_confirm {
+        Some(delete_view(state, name))
+    } else if state.about_open {
+        Some(about_view(state))
+    } else {
+        state
+            .update_done
+            .as_deref()
+            .map(|v| update_done_view(state, v))
+    };
+    if let Some(d) = dialog {
+        layers.push(iced::widget::opaque(
+            container(space::Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(|_| iced::widget::container::Style {
+                    background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.45))),
+                    ..Default::default()
+                }),
+        ));
+        layers.push(d);
+    }
+    iced::widget::Stack::with_children(layers)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+/// Campo do token (recebe o foco quando a caixa abre).
+pub const TOKEN_FIELD: &str = "token";
+
+/// Cartao de dialogo centralizado na janela.
+fn dialog_card<'a>(content: Element<'a, Message>, dark: bool) -> Element<'a, Message> {
+    container(container(card(content, dark)).max_width(400))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(24)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// Certificado mudou (regra 3) — "Cancelar" e o padrao (Python).
+fn cert_dialog<'a>(state: &'a AppState, c: &'a state::CertPrompt) -> Element<'a, Message> {
+    let dark = state.dark();
+
+    iced::widget::column![
+                text(format!("O certificado de {} mudou", c.key)).size(15),
+                space::Space::new().height(6),
+                text(format!(
+                    "Isso acontece quando o certificado do FortiGate é renovado, mas também pode indicar interceptação.\n\nAnterior: {}\nAtual:     {}",
+                    c.old, c.new
+                ))
+                .size(13)
+                .color(pal(dark, "muted"))
+                .width(Length::Fill),
+                space::Space::new().height(10),
+                iced::widget::row![
+                    space::horizontal(),
+                    small_button("Cancelar", pal(dark, "hover"), pal(dark, "text"), pal(dark, "border"), Message::CertAnswer(false)),
+                    small_button("Confiar e conectar", pal(dark, "brand"), Color::WHITE, pal(dark, "brand"), Message::CertAnswer(true)),
+                ]
+                .spacing(8)
+            ]
+            .spacing(8)
+        .into()
+}
+
+/// "Insira o token" (regra 4) — Enter envia, "Cancelar" encerra na hora.
+fn token_dialog<'a>(
+    state: &'a AppState,
+    s: &'a std::sync::Arc<verkomvpn_core::session::Session>,
+) -> Element<'a, Message> {
+    let dark = state.dark();
+
+    iced::widget::column![
+        text("Insira o token").size(17),
+        text(s.name().to_string())
+            .size(13)
+            .color(pal(dark, "muted")),
+        space::Space::new().height(4),
+        field(dark, "código", &state.token_field)
+            .id(TOKEN_FIELD)
+            .on_input(Message::TokenChanged)
+            .on_submit(Message::TokenSend)
+            .padding(8),
+        space::Space::new().height(8),
+        iced::widget::row![
+            space::horizontal(),
+            small_button(
+                "Cancelar",
+                pal(dark, "hover"),
+                pal(dark, "text"),
+                pal(dark, "border"),
+                Message::TokenCancel
+            ),
+            small_button(
+                "Enviar",
+                pal(dark, "brand"),
+                Color::WHITE,
+                pal(dark, "brand"),
+                Message::TokenSend
+            ),
+        ]
+        .spacing(8)
+    ]
+    .spacing(8)
     .into()
 }
 
@@ -1040,6 +1153,13 @@ fn menu_column<'a>(state: &'a AppState) -> iced::widget::Column<'a, Message> {
         false,
         Message::MenuDiagnostics,
     ));
+    // depuracao: com isso desligado (padrao) o log nem aparece na janela
+    col = col.push(menu_row(
+        dark,
+        "Mostrar logs (depuração)",
+        state.show_log(),
+        Message::MenuShowLog(!state.show_log()),
+    ));
     // secao 3 — sobre (Python `about_sec`)
     col = col.push(sep(dark));
     let about = format!("Sobre o {}", autostart::APP_NAME);
@@ -1105,7 +1225,7 @@ fn about_view<'a>(state: &'a AppState) -> Element<'a, Message> {
                         .color(pal(dark, "muted")),
                     space::Space::new().height(10),
                     iced::widget::row![
-                        space::Space::new(),
+                        space::horizontal(),
                         small_button(
                             "Fechar",
                             pal(dark, "brand"),
@@ -1154,7 +1274,7 @@ fn update_done_view<'a>(state: &'a AppState, version: &'a str) -> Element<'a, Me
                         .width(Length::Fill),
                     space::Space::new().height(10),
                     iced::widget::row![
-                        space::Space::new(),
+                        space::horizontal(),
                         small_button(
                             "Depois",
                             pal(dark, "hover"),

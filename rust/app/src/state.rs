@@ -160,6 +160,8 @@ pub enum Message {
     MenuDefaultEngine(String),
     /// Menu ☰: "Iniciar com o sistema" (.desktop do autostart).
     MenuAutostart(bool),
+    /// Menu ☰: "Mostrar logs (depuração)" (`show_log`, padrao desligado).
+    MenuShowLog(bool),
     /// Menu ☰: "Esconder a janela ao conectar" (`hide_on_connect`, padrao on).
     MenuHideOnConnect(bool),
     /// Menu ☰: "Verificar atualizações automaticamente" (`check_updates`, padrao on).
@@ -262,6 +264,7 @@ impl fmt::Debug for Message {
             Message::MenuDefaultEngine(e) => f.debug_tuple("MenuDefaultEngine").field(e).finish(),
             Message::MenuAutostart(v) => f.debug_tuple("MenuAutostart").field(v).finish(),
             Message::MenuHideOnConnect(v) => f.debug_tuple("MenuHideOnConnect").field(v).finish(),
+            Message::MenuShowLog(v) => f.debug_tuple("MenuShowLog").field(v).finish(),
             Message::MenuCheckUpdates(v) => f.debug_tuple("MenuCheckUpdates").field(v).finish(),
             Message::MenuDiagnostics => f.write_str("MenuDiagnostics"),
             Message::MenuAbout => f.write_str("MenuAbout"),
@@ -471,6 +474,8 @@ pub struct AppState {
     pub pending_clipboard: Option<String>,
     /// "Detalhes da conexão (log)" aberto (Python: expander, fechado).
     pub log_open: bool,
+    /// A caixa do token abriu: o `update` do main poe o foco no campo.
+    pub pending_focus_token: bool,
     /// Esconder a janela agora (conectou e "Esconder a janela ao conectar").
     pub pending_hide: bool,
     /// Ja' escondeu nesta sessao (so' na primeira vez que conecta).
@@ -546,6 +551,7 @@ impl AppState {
             shots_queue: Vec::new(),
             log_open: false,
             pending_hide: false,
+            pending_focus_token: false,
             hid_for_session: false,
         }
     }
@@ -596,6 +602,7 @@ impl AppState {
             shots_queue: Vec::new(),
             log_open: false,
             pending_hide: false,
+            pending_focus_token: false,
             hid_for_session: false,
         }
     }
@@ -612,7 +619,10 @@ impl AppState {
                 }
             }
             Message::Status(text) => self.status = text,
-            Message::ShowToken(s) => self.token = Some(s),
+            Message::ShowToken(s) => {
+                self.token = Some(s);
+                self.pending_focus_token = true;
+            }
             Message::CloseToken => self.token = None,
             Message::Notify(t, b) => self.pending_notify = Some((t, b)),
             Message::ConfirmCert(p) => self.cert = Some(p),
@@ -737,6 +747,13 @@ impl AppState {
                 self.menu_open = false;
                 self.set_pref("hide_on_connect", v);
             }
+            Message::MenuShowLog(v) => {
+                self.menu_open = false;
+                self.set_pref("show_log", v);
+                if !v {
+                    self.log_open = false;
+                }
+            }
             Message::MenuCheckUpdates(v) => {
                 self.menu_open = false;
                 self.set_pref("check_updates", v);
@@ -794,6 +811,15 @@ impl AppState {
 
     // --------------------------------------------------------- menu ☰ ---
     /// Bool de preferencia da config (Python `self.cfg.get(key, True)`).
+    /// "Mostrar logs (depuração)": desligado se nunca foi ligado.
+    pub fn show_log(&self) -> bool {
+        self.config
+            .data
+            .get("show_log")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
     pub fn pref_bool(&self, key: &str) -> bool {
         self.config
             .data
@@ -1429,16 +1455,6 @@ impl AppState {
     }
 
     /// Traz a janela de volta (bandeja "Mostrar" / instancia repetida).
-    pub fn show_window_task(&self) -> iced::Task<Message> {
-        match self.window {
-            Some(id) => iced::Task::batch([
-                iced::window::set_mode(id, iced::window::Mode::Windowed),
-                iced::window::gain_focus(id),
-            ]),
-            None => iced::Task::none(),
-        }
-    }
-
     /// Publica o snapshot da bandeja (so' quando algo mudou — o `sync`
     /// compara antes de pedir update ao ksni).
     pub fn sync_tray(&self) {
@@ -2462,6 +2478,22 @@ mod tests {
 
     /// "Tema" grava na config, aplica na hora e fecha o menu
     /// (Python `_on_theme`).
+    /// O log e' de depuracao: desligado por padrao, ligado pelo menu (e
+    /// gravado), e desligar tambem fecha o log aberto.
+    #[test]
+    fn show_log_is_off_by_default_and_persists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        assert!(!st.show_log());
+        st.apply(Message::MenuShowLog(true));
+        assert!(st.show_log());
+        assert_eq!(st.config.data["show_log"], json!(true));
+        st.apply(Message::LogToggled);
+        assert!(st.log_open);
+        st.apply(Message::MenuShowLog(false));
+        assert!(!st.show_log() && !st.log_open);
+    }
+
     #[test]
     fn menu_theme_persists_and_applies() {
         let tmp = tempfile::tempdir().unwrap();

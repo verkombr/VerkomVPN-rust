@@ -126,6 +126,13 @@ pub fn boot(dir: PathBuf) -> (AppState, Task<Message>) {
             "escuro-3-editar"
         }));
         steps.push(Step::Do(Message::EditorCancel));
+        steps.push(Step::Do(Message::MenuToggled));
+        steps.push(Step::Shot(if tag == "claro" {
+            "claro-4-menu"
+        } else {
+            "escuro-4-menu"
+        }));
+        steps.push(Step::Do(Message::MenuToggled));
     }
     steps.push(Step::Quit);
     steps.reverse(); // pop() tira do fim
