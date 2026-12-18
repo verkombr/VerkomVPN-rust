@@ -76,6 +76,10 @@ jobs:
       - name: Clippy (Windows)
         working-directory: rust
         run: cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+      - name: Clippy (Windows, versao de teste)
+        if: always()
+        working-directory: rust
+        run: cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc --features verkomvpn-app/teste,verkomvpn-service/teste -- -D warnings
       - name: Testes (Windows)
         if: always()
         working-directory: rust
@@ -240,6 +244,64 @@ jobs:
               Get-Content $log
             }
           }
+
+      # Versao de teste (lado a lado com a VerkomVPN Python): outro servico
+      # (VerkomVPNRustTeste), outro pipe, outra pasta, outro AppId. O
+      # instalador sai como artefato verkomvpn-rust-teste-windows.
+      - name: Build da versao de teste (servico e app)
+        working-directory: rust
+        run: cargo build --release --target x86_64-pc-windows-msvc -p verkomvpn-service -p verkomvpn-app --features verkomvpn-app/teste,verkomvpn-service/teste
+      - name: Montar a pasta da versao de teste
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = "build\windows\stage-teste"
+          $rel = "rust\target\x86_64-pc-windows-msvc\release"
+          New-Item -ItemType Directory -Force "$stage\service" | Out-Null
+          Copy-Item "$rel\VerkomVPN-Service.exe" "$stage\service\VerkomVPN-Rust-Service.exe"
+          Copy-Item "$rel\verkomvpn-app.exe" "$stage\VerkomVPN-Rust.exe"
+          Copy-Item "build\windows\stage\openconnect" "$stage\openconnect" -Recurse
+          & "$stage\service\VerkomVPN-Rust-Service.exe" --selftest
+          if ($LASTEXITCODE -ne 0) { throw "autoteste do servico de teste falhou (codigo $LASTEXITCODE)" }
+          Get-ChildItem $stage -Recurse -File | Format-Table FullName, Length
+      - name: Inno Setup
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+      - name: Gerar o instalador de teste
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = (Select-String -Path "rust\Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $v = "$ver-teste.$($env:GITHUB_SHA.Substring(0, 7))"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$v" "/DStageDir=$PWD\build\windows\stage-teste" "/DOutputDir=$PWD\dist" "packaging\windows\installer-teste.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC falhou (codigo $LASTEXITCODE)" }
+      - name: Instalar e desinstalar a versao de teste (sem tela)
+        run: |
+          $ErrorActionPreference = "Stop"
+          $setup = Get-ChildItem "dist\VerkomVPN-Rust-Teste-Setup-*.exe" | Select-Object -First 1
+          $p = Start-Process $setup.FullName -PassThru -Wait -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"
+          if ($p.ExitCode -ne 0) { throw "instalacao falhou (codigo $($p.ExitCode))" }
+          $svc = Get-Service VerkomVPNRustTeste -ErrorAction SilentlyContinue
+          if (-not $svc) { throw "o servico VerkomVPNRustTeste nao foi criado" }
+          Write-Host "servico VerkomVPNRustTeste: $($svc.Status)"
+          if ($svc.Status -ne "Running") { throw "o servico de teste nao esta rodando" }
+          if (Get-Service VerkomVPN -ErrorAction SilentlyContinue) { throw "a versao de teste criou o servico VerkomVPN (o da Python)" }
+          $dir = Join-Path $env:ProgramFiles "VerkomVPN Rust Teste"
+          foreach ($f in "VerkomVPN-Rust.exe", "service\VerkomVPN-Rust-Service.exe", "openconnect\openconnect.exe", "openconnect\wintun.dll") {
+            if (-not (Test-Path (Join-Path $dir $f))) { throw "faltou $f na instalacao" }
+          }
+          $p = Start-Process (Join-Path $dir "unins000.exe") -PassThru -Wait -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"
+          for ($i = 0; $i -lt 60 -and (Get-Service VerkomVPNRustTeste -ErrorAction SilentlyContinue); $i++) {
+            Start-Sleep -Seconds 1
+          }
+          if (Get-Service VerkomVPNRustTeste -ErrorAction SilentlyContinue) { throw "desinstalar nao removeu o servico de teste" }
+          Write-Host "instalar/desinstalar: ok"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: verkomvpn-rust-teste-windows
+          path: dist/VerkomVPN-Rust-Teste-Setup-*.exe
+          if-no-files-found: error
 
   # Pacote da versao de teste (lado a lado com a versao Python): artefato
   # verkomvpn-rust-teste-deb. Ver packaging/linux/build-deb-teste.sh.

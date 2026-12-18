@@ -22,8 +22,15 @@ use windows::Win32::System::Services::{
 };
 
 /// Nome do servico no SCM (Python `SERVICE_NAME`).
+#[cfg(not(feature = "teste"))]
 pub const SERVICE_NAME: &str = "VerkomVPN";
+#[cfg(not(feature = "teste"))]
 pub const SERVICE_DISPLAY_NAME: &str = "VerkomVPN";
+/// Versao de teste: servico proprio (convive com o da versao Python).
+#[cfg(feature = "teste")]
+pub const SERVICE_NAME: &str = "VerkomVPNRustTeste";
+#[cfg(feature = "teste")]
+pub const SERVICE_DISPLAY_NAME: &str = "VerkomVPN Rust (teste)";
 /// Python `_svc_description_` (exibida no Gerenciador de Servicos).
 pub const SERVICE_DESCRIPTION: &str = "Inicia os túneis VPN do VerkomVPN (OpenConnect) com privilégio de sistema. Só aceita pedidos de usuários logados na máquina.";
 

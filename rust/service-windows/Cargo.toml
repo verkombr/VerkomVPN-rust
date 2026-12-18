@@ -11,6 +11,11 @@ description = "Servico do Windows (LocalSystem) do VerkomVPN: OpenConnect via na
 name = "VerkomVPN-Service"
 path = "src/main.rs"
 
+[features]
+# Versao de teste lado a lado com a versao Python: servico, pipe e pasta de
+# log proprios (`VerkomVPNRustTeste`, `\\.\pipe\VerkomVPN-Rust-Teste`).
+teste = []
+
 [dependencies]
 # data/hora local das linhas de log (Python time.strftime)
 chrono.workspace = true

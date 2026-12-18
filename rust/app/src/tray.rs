@@ -1,22 +1,21 @@
-//! Bandeja (StatusNotifierItem via ksni), em thread propria.
+//! Bandeja: Linux (StatusNotifierItem via ksni) e Windows (icone de
+//! notificacao via tray-icon), cada uma em thread propria.
 //!
-//! O ksni blocking roda o servico em uma thread (zbus/tokio internos); os
-//! callback nunca tocam a UI — so' postam `Message` no loop. O menu e'
-//! reconstruido a partir do snapshot `Data` que a thread principal publica
-//! em `Tray::sync` (com deteccao de mudanca: nada de update desnecessario).
+//! Os callbacks nunca tocam a UI — so' postam `Message` no loop. O menu e'
+//! montado de forma neutra (`entries`) a partir do snapshot `Data` que a
+//! thread principal publica em `Tray::sync` (com deteccao de mudanca: nada
+//! de update desnecessario); cada backend so' traduz para o seu tipo.
 //!
 //! O Python usa o mesmo esquema: `Tray.update(icon, title, text, items)`
 //! com `Abrir {APP}`, status desabilitado, Desconectar OU conectores,
 //! Atualizar (so' quando ha atualizacao) e Sair.
 
-use std::sync::{Arc, Mutex};
-
-use ksni::blocking::TrayMethods;
-use ksni::menu::{MenuItem, StandardItem, SubMenu};
-use ksni::ToolTip;
-
-use crate::loop_::Loop as UiLoop;
 use crate::state::{AppState, Message};
+
+#[cfg(not(windows))]
+pub use linux::{spawn, Tray};
+#[cfg(windows)]
+pub use win::{spawn, Tray};
 
 /// Snapshot que a thread principal publica (e a bandeja le).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -35,175 +34,82 @@ pub struct Data {
     pub update: Option<String>,
 }
 
-/// O item da bandeja no mundo ksni (roda em outra thread).
-pub struct State {
-    loop_: Arc<UiLoop>,
-    data: Arc<Mutex<Data>>,
-}
-
-/// Alca do app: o handle (atualizar/derrubar) + o snapshot compartilhado.
-pub struct Tray {
-    pub handle: ksni::blocking::Handle<State>,
-    pub data: Arc<Mutex<Data>>,
-}
-
-impl Tray {
-    /// Publica o snapshot; atualiza a bandeja so' se algo mudou.
-    pub fn sync(&self, d: Data) {
-        let mut g = self.data.lock().unwrap();
-        if *g != d {
-            *g = d;
-            drop(g);
-            self.handle.update(|_| {});
-        }
-    }
-}
-
-/// Cria e dispara a bandeja (so' no main — testes nunca chamam: o spawn
-/// depende de D-Bus e pode demorar/falhar em ambiente sem watcher).
-pub fn spawn(loop_: Arc<UiLoop>) -> Result<Tray, ksni::Error> {
-    let data = Arc::new(Mutex::new(Data::default()));
-    let handle = State {
-        loop_,
-        data: data.clone(),
-    }
-    .spawn()?;
-    Ok(Tray { handle, data })
-}
-
-/// Pasta dos icones de estado instalada pelo pacote `verkomvpn`.
-pub const ICON_DIR: &str = "/usr/share/verkomvpn/icons";
-
-impl ksni::Tray for State {
-    fn id(&self) -> String {
-        if cfg!(feature = "teste") {
-            "verkomvpn-rust-teste".into()
-        } else {
-            "verkomvpn".into()
-        }
-    }
-
-    fn title(&self) -> String {
-        crate::autostart::APP_NAME.to_string()
-    }
-
-    fn icon_name(&self) -> String {
-        self.data.lock().unwrap().icon.clone()
-    }
-
-    /// Onde estao os icones `verkomvpn-on/off/busy` (Python `IconThemePath`):
-    /// ficam fora do tema padrao, entao a barra superior precisa da pasta.
-    fn icon_theme_path(&self) -> String {
-        ICON_DIR.to_string()
-    }
-
-    fn tool_tip(&self) -> ToolTip {
-        let d = self.data.lock().unwrap();
-        ToolTip {
-            icon_name: d.icon.clone(),
-            title: crate::autostart::APP_NAME.to_string(),
-            description: d.status.clone(),
-            ..Default::default()
-        }
-    }
-
-    /// Clique simples: mostrar a janela (mesmo papel do "Abrir" do Python;
-    /// o toggle hide/show la vira "Mostrar" aqui, como pede o RUST-PORT).
-    fn activate(&mut self, _x: i32, _y: i32) {
-        self.loop_.post_message(Message::TrayShow);
-    }
-
-    fn menu(&self) -> Vec<MenuItem<State>> {
-        let d = self.data.lock().unwrap().clone();
-        let loop_ = self.loop_.clone();
-        build_menu(&d, move |m| loop_.post_message(m))
-    }
-}
-
-/// Monta o menu de um snapshot (funcao pura: testavel sem D-Bus).
-/// `post` e' `Send`: roda na thread do ksni (o callback e' `Send`).
-fn build_menu(d: &Data, post: impl Fn(Message) + Clone + Send + 'static) -> Vec<MenuItem<State>> {
-    fn item(
+/// Item do menu, igual nos dois sistemas.
+#[derive(Clone, Debug)]
+pub enum Entry {
+    /// Item clicavel (ou so' informativo, com `enabled=false`): ao clicar,
+    /// as mensagens vao para o loop, na ordem.
+    Item {
         label: String,
         enabled: bool,
-        f: impl Fn(&mut State) + Send + 'static,
-    ) -> MenuItem<State> {
-        let i = StandardItem::<State> {
-            label,
-            enabled,
-            activate: Box::new(f),
-            ..Default::default()
-        };
-        i.into()
+        msgs: Vec<Message>,
+    },
+    /// Submenu ("Conectar a…").
+    Sub {
+        label: String,
+        items: Vec<Entry>,
+    },
+    Separator,
+}
+
+fn item(label: String, msgs: Vec<Message>) -> Entry {
+    Entry::Item {
+        label,
+        enabled: true,
+        msgs,
     }
+}
 
-    let mut items: Vec<MenuItem<State>> = Vec::new();
-    items.push(item(
-        format!("Abrir {}", crate::autostart::APP_NAME),
-        true,
-        {
-            let p = post.clone();
-            move |_| p(Message::TrayShow)
+/// Monta o menu de um snapshot (funcao pura: testavel sem D-Bus/Win32).
+pub fn entries(d: &Data) -> Vec<Entry> {
+    let mut items = vec![
+        item(
+            format!("Abrir {}", crate::autostart::APP_NAME),
+            vec![Message::TrayShow],
+        ),
+        // status: 70 chars como no Python, desabilitado (apenas informativo)
+        Entry::Item {
+            label: d.status.chars().take(70).collect(),
+            enabled: false,
+            msgs: Vec::new(),
         },
-    ));
-    // status: 70 chars como no Python, desabilitado (apenas informativo)
-    items.push(item(d.status.chars().take(70).collect(), false, |_| {}));
-    items.push(MenuItem::Separator);
-
+        Entry::Separator,
+    ];
     if d.session {
-        items.push(item("Desconectar".into(), true, {
-            let p = post.clone();
-            move |_| p(Message::TrayDisconnect)
-        }));
+        items.push(item("Desconectar".into(), vec![Message::TrayDisconnect]));
     } else {
         if let Some(last) = &d.last {
             items.push(item(
                 format!("Conectar: {}", last.chars().take(50).collect::<String>()),
-                true,
-                {
-                    let p = post.clone();
-                    let n = last.clone();
-                    move |_| p(Message::TrayConnect(n.clone()))
-                },
+                vec![Message::TrayConnect(last.clone())],
             ));
         }
         if !d.profiles.is_empty() {
-            let sub = SubMenu::<State> {
+            items.push(Entry::Sub {
                 label: "Conectar a…".into(),
-                submenu: d
+                items: d
                     .profiles
                     .iter()
                     .map(|n| {
-                        item(n.chars().take(60).collect(), true, {
-                            let p = post.clone();
-                            let name = n.clone();
-                            move |_| p(Message::TrayConnect(name.clone()))
-                        })
+                        item(
+                            n.chars().take(60).collect(),
+                            vec![Message::TrayConnect(n.clone())],
+                        )
                     })
                     .collect(),
-                ..Default::default()
-            };
-            items.push(sub.into());
+            });
         }
     }
-
     if let Some(v) = &d.update {
         // Python: `self.present(); self._start_update()` — a janela abre
         // e o download comeca
-        items.push(item(format!("Atualizar para a versão {v}"), true, {
-            let p = post.clone();
-            move |_| {
-                p(Message::TrayShow);
-                p(Message::UpdateStart);
-            }
-        }));
+        items.push(item(
+            format!("Atualizar para a versão {v}"),
+            vec![Message::TrayShow, Message::UpdateStart],
+        ));
     }
-
-    items.push(MenuItem::Separator);
-    items.push(item("Sair".into(), true, {
-        let p = post.clone();
-        move |_| p(Message::TrayQuit)
-    }));
+    items.push(Entry::Separator);
+    items.push(item("Sair".into(), vec![Message::TrayQuit]));
     items
 }
 
@@ -231,9 +137,386 @@ pub fn snapshot(state: &AppState) -> Data {
     }
 }
 
+// ------------------------------------------------------------ Linux ---
+#[cfg(not(windows))]
+mod linux {
+    use std::sync::{Arc, Mutex};
+
+    use ksni::blocking::TrayMethods;
+    use ksni::menu::{MenuItem, StandardItem, SubMenu};
+    use ksni::ToolTip;
+
+    use super::{entries, Data, Entry};
+    use crate::loop_::Loop as UiLoop;
+    use crate::state::Message;
+
+    /// O item da bandeja no mundo ksni (roda em outra thread).
+    pub struct State {
+        pub(super) loop_: Arc<UiLoop>,
+        pub(super) data: Arc<Mutex<Data>>,
+    }
+
+    /// Alca do app: o handle (atualizar/derrubar) + o snapshot compartilhado.
+    pub struct Tray {
+        handle: ksni::blocking::Handle<State>,
+        data: Arc<Mutex<Data>>,
+    }
+
+    impl Tray {
+        /// Publica o snapshot; atualiza a bandeja so' se algo mudou.
+        pub fn sync(&self, d: Data) {
+            let mut g = self.data.lock().unwrap();
+            if *g != d {
+                *g = d;
+                drop(g);
+                self.handle.update(|_| {});
+            }
+        }
+
+        /// Derruba o servico da bandeja (Sair).
+        pub fn shutdown(self) {
+            self.handle.shutdown().wait();
+        }
+    }
+
+    /// Cria e dispara a bandeja (so' no main — testes nunca chamam: o spawn
+    /// depende de D-Bus e pode demorar/falhar em ambiente sem watcher).
+    pub fn spawn(loop_: Arc<UiLoop>) -> Result<Tray, ksni::Error> {
+        let data = Arc::new(Mutex::new(Data::default()));
+        let handle = State {
+            loop_,
+            data: data.clone(),
+        }
+        .spawn()?;
+        Ok(Tray { handle, data })
+    }
+
+    /// Pasta dos icones de estado instalada pelo pacote `verkomvpn`.
+    pub const ICON_DIR: &str = "/usr/share/verkomvpn/icons";
+
+    impl ksni::Tray for State {
+        fn id(&self) -> String {
+            if cfg!(feature = "teste") {
+                "verkomvpn-rust-teste".into()
+            } else {
+                "verkomvpn".into()
+            }
+        }
+
+        fn title(&self) -> String {
+            crate::autostart::APP_NAME.to_string()
+        }
+
+        fn icon_name(&self) -> String {
+            self.data.lock().unwrap().icon.clone()
+        }
+
+        /// Onde estao os icones `verkomvpn-on/off/busy` (Python
+        /// `IconThemePath`): ficam fora do tema padrao, entao a barra
+        /// superior precisa da pasta.
+        fn icon_theme_path(&self) -> String {
+            ICON_DIR.to_string()
+        }
+
+        fn tool_tip(&self) -> ToolTip {
+            let d = self.data.lock().unwrap();
+            ToolTip {
+                icon_name: d.icon.clone(),
+                title: crate::autostart::APP_NAME.to_string(),
+                description: d.status.clone(),
+                ..Default::default()
+            }
+        }
+
+        /// Clique simples: mostrar a janela (mesmo papel do "Abrir" do Python).
+        fn activate(&mut self, _x: i32, _y: i32) {
+            self.loop_.post_message(Message::TrayShow);
+        }
+
+        fn menu(&self) -> Vec<MenuItem<State>> {
+            let d = self.data.lock().unwrap().clone();
+            let loop_ = self.loop_.clone();
+            build_menu(&d, move |m| loop_.post_message(m))
+        }
+    }
+
+    /// Traduz o menu neutro para o ksni. `post` e' `Send`: roda na thread
+    /// do ksni.
+    pub(super) fn build_menu(
+        d: &Data,
+        post: impl Fn(Message) + Clone + Send + 'static,
+    ) -> Vec<MenuItem<State>> {
+        fn convert(
+            e: Entry,
+            post: &(impl Fn(Message) + Clone + Send + 'static),
+        ) -> MenuItem<State> {
+            match e {
+                Entry::Item {
+                    label,
+                    enabled,
+                    msgs,
+                } => {
+                    let p = post.clone();
+                    StandardItem::<State> {
+                        label,
+                        enabled,
+                        activate: Box::new(move |_| {
+                            for m in &msgs {
+                                p(m.clone());
+                            }
+                        }),
+                        ..Default::default()
+                    }
+                    .into()
+                }
+                Entry::Sub { label, items } => SubMenu::<State> {
+                    label,
+                    submenu: items.into_iter().map(|i| convert(i, post)).collect(),
+                    ..Default::default()
+                }
+                .into(),
+                Entry::Separator => MenuItem::Separator,
+            }
+        }
+        entries(d).into_iter().map(|e| convert(e, &post)).collect()
+    }
+}
+
+// ---------------------------------------------------------- Windows ---
+#[cfg(windows)]
+mod win {
+    //! Icone na area de notificacao (Python: `QSystemTrayIcon`). O
+    //! tray-icon cria uma janela oculta na thread que o constroi; essa
+    //! thread precisa de um loop de mensagens do Win32, entao ela e' nossa:
+    //! roda o `GetMessageW` e, quando a UI publica um snapshot novo
+    //! (`WM_SYNC`), refaz menu, icone e dica.
+
+    use std::collections::HashMap;
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::thread::JoinHandle;
+
+    use tray_icon::menu::{IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+    use tray_icon::{
+        Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW, TranslateMessage, MSG,
+        PM_NOREMOVE, WM_APP, WM_QUIT, WM_USER,
+    };
+
+    use super::{entries, Data, Entry};
+    use crate::loop_::Loop as UiLoop;
+    use crate::state::Message;
+
+    /// "O snapshot mudou": refazer menu/icone/dica.
+    const WM_SYNC: u32 = WM_APP + 1;
+
+    /// Mensagens de cada item do menu (o muda devolve so' o id).
+    type Actions = Arc<Mutex<HashMap<String, Vec<Message>>>>;
+
+    /// Alca do app: snapshot compartilhado + a thread da bandeja.
+    pub struct Tray {
+        data: Arc<Mutex<Data>>,
+        thread_id: u32,
+        join: Option<JoinHandle<()>>,
+    }
+
+    impl Tray {
+        /// Publica o snapshot; acorda a thread so' se algo mudou.
+        pub fn sync(&self, d: Data) {
+            let mut g = self.data.lock().unwrap();
+            if *g != d {
+                *g = d;
+                drop(g);
+                // SAFETY: so' posta uma mensagem para a fila da thread
+                unsafe {
+                    PostThreadMessageW(self.thread_id, WM_SYNC, 0, 0);
+                }
+            }
+        }
+
+        /// Encerra o loop da thread (o icone some com o `TrayIcon`).
+        pub fn shutdown(mut self) {
+            // SAFETY: so' posta uma mensagem para a fila da thread
+            unsafe {
+                PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+            }
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
+
+    /// Sobe a thread da bandeja; volta quando o icone ja' existe (ou falhou).
+    pub fn spawn(loop_: Arc<UiLoop>) -> Result<Tray, String> {
+        let data = Arc::new(Mutex::new(Data::default()));
+        let (tx, rx) = mpsc::channel::<Result<u32, String>>();
+        let d2 = data.clone();
+        let join = std::thread::Builder::new()
+            .name("bandeja".into())
+            .spawn(move || run(loop_, d2, tx))
+            .map_err(|e| e.to_string())?;
+        let thread_id = rx.recv().map_err(|e| e.to_string())??;
+        Ok(Tray {
+            data,
+            thread_id,
+            join: Some(join),
+        })
+    }
+
+    /// Icones de estado (pixels RGBA 32x32 gerados dos PNG do projeto).
+    fn icon(name: &str) -> Option<Icon> {
+        let raw: &[u8] = match name {
+            "verkomvpn-on" => include_bytes!("../assets/tray-on-32.rgba"),
+            "verkomvpn-busy" => include_bytes!("../assets/tray-busy-32.rgba"),
+            _ => include_bytes!("../assets/tray-off-32.rgba"),
+        };
+        Icon::from_rgba(raw.to_vec(), 32, 32).ok()
+    }
+
+    /// Dica do icone: nome + status (o Windows corta em 127 caracteres).
+    fn tooltip(d: &Data) -> String {
+        let t = if d.status.is_empty() {
+            crate::autostart::APP_NAME.to_string()
+        } else {
+            format!("{}\n{}", crate::autostart::APP_NAME, d.status)
+        };
+        t.chars().take(120).collect()
+    }
+
+    /// Traduz o menu neutro para o muda; guarda as mensagens por id.
+    fn build(d: &Data) -> (Menu, HashMap<String, Vec<Message>>) {
+        fn add(
+            e: Entry,
+            n: &mut usize,
+            map: &mut HashMap<String, Vec<Message>>,
+        ) -> Box<dyn IsMenuItem> {
+            match e {
+                Entry::Item {
+                    label,
+                    enabled,
+                    msgs,
+                } => {
+                    *n += 1;
+                    let id = format!("item-{n}");
+                    map.insert(id.clone(), msgs);
+                    Box::new(MenuItem::with_id(id, label, enabled, None))
+                }
+                Entry::Sub { label, items } => {
+                    let sub = Submenu::new(label, true);
+                    for i in items {
+                        let child = add(i, n, map);
+                        let _ = sub.append(child.as_ref());
+                    }
+                    Box::new(sub)
+                }
+                Entry::Separator => Box::new(PredefinedMenuItem::separator()),
+            }
+        }
+        let menu = Menu::new();
+        let mut map = HashMap::new();
+        let mut n = 0;
+        for e in entries(d) {
+            let it = add(e, &mut n, &mut map);
+            let _ = menu.append(it.as_ref());
+        }
+        (menu, map)
+    }
+
+    fn run(loop_: Arc<UiLoop>, data: Arc<Mutex<Data>>, tx: mpsc::Sender<Result<u32, String>>) {
+        // SAFETY: chamadas Win32 sem ponteiros guardados; o MSG e' local
+        let thread_id = unsafe { GetCurrentThreadId() };
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        // cria a fila de mensagens ANTES de devolver o id (senao um
+        // PostThreadMessageW logo no comeco se perderia)
+        unsafe {
+            PeekMessageW(
+                &mut msg,
+                std::ptr::null_mut(),
+                WM_USER,
+                WM_USER,
+                PM_NOREMOVE,
+            );
+        }
+
+        let actions: Actions = Arc::new(Mutex::new(HashMap::new()));
+        {
+            let (loop_, actions) = (loop_.clone(), actions.clone());
+            MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
+                let msgs = actions.lock().unwrap().get(&e.id.0).cloned();
+                for m in msgs.unwrap_or_default() {
+                    loop_.post_message(m);
+                }
+            })));
+        }
+        {
+            let loop_ = loop_.clone();
+            // clique esquerdo (ou duplo): mostrar a janela; o direito abre o menu
+            TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| match e {
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+                | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                } => loop_.post_message(Message::TrayShow),
+                _ => {}
+            }));
+        }
+
+        let snap = data.lock().unwrap().clone();
+        let (menu, map) = build(&snap);
+        *actions.lock().unwrap() = map;
+        let mut builder = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
+            .with_tooltip(tooltip(&snap));
+        if let Some(i) = icon(&snap.icon) {
+            builder = builder.with_icon(i);
+        }
+        let tray: TrayIcon = match builder.build() {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = tx.send(Err(e.to_string()));
+                return;
+            }
+        };
+        let _ = tx.send(Ok(thread_id));
+
+        loop {
+            // SAFETY: MSG local; GetMessageW devolve 0 no WM_QUIT e -1 no erro
+            let r = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
+            if r == 0 || r == -1 {
+                break;
+            }
+            if msg.hwnd.is_null() && msg.message == WM_SYNC {
+                let snap = data.lock().unwrap().clone();
+                let (menu, map) = build(&snap);
+                *actions.lock().unwrap() = map;
+                tray.set_menu(Some(Box::new(menu)));
+                let _ = tray.set_icon(icon(&snap.icon));
+                let _ = tray.set_tooltip(Some(tooltip(&snap)));
+                continue;
+            }
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        drop(tray);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(windows))]
+    use crate::loop_::Loop as UiLoop;
+    #[cfg(not(windows))]
+    use std::sync::{Arc, Mutex};
 
     /// Perfis ja' ordenados: a ordenacao e' responsabilidade do
     /// `snapshot` (teste abaixo); o menu apenas mostra na ordem dada.
@@ -248,53 +531,69 @@ mod tests {
         }
     }
 
-    fn labels(items: &[MenuItem<State>]) -> Vec<String> {
+    fn labels(items: &[Entry]) -> Vec<String> {
         items
             .iter()
-            .filter_map(|m| match m {
-                MenuItem::Standard(i) => Some(i.label.clone()),
-                MenuItem::SubMenu(s) => Some(s.label.clone()),
-                MenuItem::Checkmark(c) => Some(c.label.clone()),
-                MenuItem::Separator => None,
-                MenuItem::RadioGroup(_) => None,
+            .filter_map(|e| match e {
+                Entry::Item { label, .. } | Entry::Sub { label, .. } => Some(label.clone()),
+                Entry::Separator => None,
             })
             .collect()
     }
 
+    fn msgs_of<'a>(items: &'a [Entry], prefix: &str) -> &'a [Message] {
+        items
+            .iter()
+            .find_map(|e| match e {
+                Entry::Item { label, msgs, .. } if label.starts_with(prefix) => {
+                    Some(msgs.as_slice())
+                }
+                _ => None,
+            })
+            .expect("item no menu")
+    }
+
+    fn open_label() -> String {
+        format!("Abrir {}", crate::autostart::APP_NAME)
+    }
+
     #[test]
     fn menu_without_session_lists_connectors() {
-        let items = build_menu(&data(), |_| {});
+        let items = entries(&data());
         assert_eq!(
             labels(&items),
             vec![
-                "Abrir VerkomVPN".to_string(),
+                open_label(),
                 "Pronto.".to_string(),
                 "Conectar: Cliente Exemplo".to_string(),
                 "Conectar a…".to_string(),
                 "Sair".to_string()
             ]
         );
-        // o submenu tem os perfis, ordenados case-insensitive (Python)
-        let sub = items.iter().find_map(|m| match m {
-            MenuItem::SubMenu(s) => Some(&s.submenu),
+        // o submenu tem os perfis, na ordem do snapshot
+        let sub = items.iter().find_map(|e| match e {
+            Entry::Sub { items, .. } => Some(items),
             _ => None,
         });
-        assert!(sub.is_some());
         assert_eq!(
-            labels(sub.unwrap()),
+            labels(sub.expect("submenu")),
             vec!["alpha".to_string(), "Beta".to_string()]
         );
+        assert!(matches!(
+            msgs_of(&items, "Conectar: "),
+            [Message::TrayConnect(n)] if n == "Cliente Exemplo"
+        ));
     }
 
     #[test]
     fn menu_with_session_only_disconnects() {
         let mut d = data();
         d.session = true;
-        let items = build_menu(&d, |_| {});
+        let items = entries(&d);
         assert_eq!(
             labels(&items),
             vec![
-                "Abrir VerkomVPN".to_string(),
+                open_label(),
                 "Pronto.".to_string(),
                 "Desconectar".to_string(),
                 "Sair".to_string()
@@ -306,10 +605,8 @@ mod tests {
     fn update_item_only_when_there_is_an_update() {
         let mut d = data();
         d.update = Some("2.0.0".into());
-        let items = build_menu(&d, |_| {});
-        assert!(labels(&items).contains(&"Atualizar para a versão 2.0.0".to_string()));
-        let d2 = data();
-        assert!(!labels(&build_menu(&d2, |_| {}))
+        assert!(labels(&entries(&d)).contains(&"Atualizar para a versão 2.0.0".to_string()));
+        assert!(!labels(&entries(&data()))
             .iter()
             .any(|l| l.starts_with("Atualizar")));
     }
@@ -320,24 +617,24 @@ mod tests {
     fn update_item_shows_the_window_and_starts_the_flow() {
         let mut d = data();
         d.update = Some("2.0.0".into());
-        let seen: Arc<Mutex<Vec<Message>>> = Arc::new(Mutex::new(Vec::new()));
-        let s = seen.clone();
-        let items = build_menu(&d, move |m| s.lock().unwrap().push(m));
-        let item = items
-            .iter()
-            .find(|m| matches!(m, MenuItem::Standard(i) if i.label.starts_with("Atualizar")))
-            .expect("item de atualizacao no menu");
-        let MenuItem::Standard(i) = item else {
-            panic!("o item de atualizacao nao e' Standard");
+        let items = entries(&d);
+        let m = msgs_of(&items, "Atualizar");
+        assert_eq!(m.len(), 2);
+        assert!(matches!(m[0], Message::TrayShow));
+        assert!(matches!(m[1], Message::UpdateStart));
+    }
+
+    /// O status e' so' informativo (desativado) e cortado em 70 caracteres.
+    #[test]
+    fn status_is_disabled_and_truncated_to_seventy_chars() {
+        let mut d = data();
+        d.status = "x".repeat(100);
+        let items = entries(&d);
+        let Entry::Item { label, enabled, .. } = &items[1] else {
+            panic!("o status e' o segundo item");
         };
-        (i.activate)(&mut State {
-            loop_: UiLoop::new(),
-            data: Arc::new(Mutex::new(Data::default())),
-        });
-        let v = seen.lock().unwrap();
-        assert_eq!(v.len(), 2);
-        assert!(matches!(v[0], Message::TrayShow));
-        assert!(matches!(v[1], Message::UpdateStart));
+        assert_eq!(label.chars().count(), 70);
+        assert!(!enabled);
     }
 
     /// `snapshot` expoe a versao descoberta: e' o que faz o item "Atualizar
@@ -359,20 +656,10 @@ mod tests {
         assert_eq!(snapshot(&st).update.as_deref(), Some("9.9.9"));
     }
 
-    #[test]
-    fn status_is_truncated_to_seventy_chars() {
-        let mut d = data();
-        d.status = "x".repeat(100);
-        let items = build_menu(&d, |_| {});
-        let status = labels(&items)[1].clone();
-        assert_eq!(status.chars().count(), 70);
-    }
-
     /// O `snapshot` ordena os perfis case-insensitive (mesmo `sorted`
     /// do Python, `key=str.lower`) e reflete sessao/ultima conexao.
     #[test]
     fn snapshot_sorts_profiles_and_reflects_state() {
-        use crate::state::AppState;
         use serde_json::json;
         use verkomvpn_core::config::Config;
         let tmp = tempfile::tempdir().unwrap();
@@ -396,11 +683,14 @@ mod tests {
         assert!(!d.session);
     }
 
+    /// Linux: o item do ksni posta as mensagens do item neutro no loop.
+    #[cfg(not(windows))]
     #[test]
-    fn menu_items_post_to_the_ui_loop() {
+    fn ksni_items_post_to_the_ui_loop() {
+        use ksni::menu::MenuItem;
         let l = UiLoop::new();
         let l2 = l.clone();
-        let items = build_menu(&data(), move |m| l2.post_message(m));
+        let items = linux::build_menu(&data(), move |m| l2.post_message(m));
         // ativa o "Sair" (ultimo item)
         let quit = items
             .last()
@@ -409,7 +699,7 @@ mod tests {
                 _ => None,
             })
             .expect("ultimo item e' o Sair");
-        quit(&mut State {
+        quit(&mut linux::State {
             loop_: l.clone(),
             data: Arc::new(Mutex::new(Data::default())),
         });

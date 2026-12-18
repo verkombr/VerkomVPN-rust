@@ -53,7 +53,9 @@ chrono = "0.4"
 # atualizacao no Windows (regra 9) — `os.startfile(path, "open", ...)`
 # do Python. So' e' usado sob cfg(windows); a versao 0.59 e a mesma que a
 # iced ja' traz, entao' nao adiciona dependencia nova ao grafo.
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# Win32_System_Registry (+ Win32_Security, exigido pelo RegCreateKeyExW):
+# "Iniciar com o sistema" no Windows (chave Run do usuario, como o Python).
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 # windows (MIT OR Apache-2.0; usando MIT): named pipe do servico (RUST-PORT
 # 3.3) — CreateNamedPipeW/CreateFileW com overlapped I/O, SDDL e
 # GetSecurityInfo para a checagem de dono SYSTEM. Versao 0.58, a mesma que a
@@ -76,6 +78,9 @@ windows = { version = "0.58", features = [
 # (equivalente ao servicemanager/start_service_ctrl_dispatcher Python)
 # do VerkomVPN — RUST-PORT 3.3. So' compila sob cfg(windows).
 windows-service = "0.8"
+# tray-icon (MIT OR Apache-2.0; usando MIT): bandeja do Windows (o ksni e'
+# D-Bus, so' Linux). Sem as features padrao (libappindicator e' do Linux).
+tray-icon = { version = "0.28", default-features = false }
 # nucleo testavel do servico (servicecore/protocol) — o crate de Windows
 # liga o named pipe e o PipeRunner nele
 verkomvpn-core = { path = "core" }

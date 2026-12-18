@@ -1590,7 +1590,7 @@ impl AppState {
             s.stop("Encerrado.");
         }
         if let Some(t) = self.tray.take() {
-            t.handle.shutdown().wait();
+            t.shutdown();
         }
         self.session = None;
         self.token = None;

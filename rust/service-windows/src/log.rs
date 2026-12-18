@@ -59,7 +59,11 @@ pub fn service_dir() -> PathBuf {
     std::env::var_os("ProgramData")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
-        .join("VerkomVPN")
+        .join(if cfg!(feature = "teste") {
+            "VerkomVPN-Rust-Teste"
+        } else {
+            "VerkomVPN"
+        })
 }
 
 #[cfg(test)]

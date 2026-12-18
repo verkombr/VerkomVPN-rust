@@ -21,7 +21,11 @@
 //! plataforma; as chamadas Win32 ficam em `#[cfg(windows)]`.
 
 /// Nome do pipe (Python `PIPE_NAME`).
+#[cfg(not(feature = "teste"))]
 pub const PIPE_NAME: &str = r"\\.\pipe\VerkomVPN";
+/// Versao de teste: pipe proprio (convive com o servico da versao Python).
+#[cfg(feature = "teste")]
+pub const PIPE_NAME: &str = r"\\.\pipe\VerkomVPN-Rust-Teste";
 /// DACL do pipe: SYSTEM e Administradores com GA; IU (usuario logado) com
 /// ler/gravar (Python `PIPE_DACL`).
 pub const PIPE_DACL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
@@ -583,7 +587,10 @@ mod tests {
     #[test]
     fn pipe_dacl_is_verbatim_python() {
         assert_eq!(PIPE_DACL, "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)");
+        #[cfg(not(feature = "teste"))]
         assert_eq!(PIPE_NAME, r"\\.\pipe\VerkomVPN");
+        #[cfg(feature = "teste")]
+        assert_eq!(PIPE_NAME, r"\\.\pipe\VerkomVPN-Rust-Teste");
         assert_eq!(SYSTEM_SID, "S-1-5-18");
         assert_eq!(BUFSIZE, 65536);
     }

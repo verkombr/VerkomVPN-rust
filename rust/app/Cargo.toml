@@ -9,13 +9,12 @@ description = "Interface do VerkomVPN (janela + bandeja) no Linux"
 # Versao de teste lado a lado com a versao Python: outro nome, outra pasta de
 # config (copiada da Python na primeira vez), outra instancia unica e sem
 # atualizacao automatica. Usa o helper e os icones do pacote `verkomvpn`.
-teste = ["verkomvpn-core/teste"]
+teste = ["verkomvpn-core/teste", "verkomvpn-service/teste"]
 
 [dependencies]
 verkomvpn-core = { path = "../core" }
 serde_json.workspace = true
 iced.workspace = true
-ksni.workspace = true
 rfd.workspace = true
 ureq.workspace = true
 rustls.workspace = true
@@ -25,6 +24,8 @@ rustls-native-certs.workspace = true
 # chaveiro usa D-Bus (`secret-service`) — no Windows a fachada `pw`
 # delega ao `winsecrets` (CredMan/DPAPI)
 [target.'cfg(not(windows))'.dependencies]
+# bandeja do Linux (StatusNotifierItem por D-Bus)
+ksni.workspace = true
 nix.workspace = true
 secret-service.workspace = true
 
@@ -36,6 +37,8 @@ windows-sys.workspace = true
 # e a checagem de dono SYSTEM da crate do servico
 verkomvpn-service = { path = "../service-windows" }
 windows.workspace = true
+# bandeja do Windows (icone de notificacao + menu)
+tray-icon.workspace = true
 # senhas: base64 do arquivo DPAPI (port de windows/secrets.py)
 base64.workspace = true
 

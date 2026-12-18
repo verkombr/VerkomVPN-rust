@@ -1,7 +1,10 @@
-//! "Iniciar com o sistema" no Linux (mesmo arquivo do Python).
+//! "Iniciar com o sistema" (mesmo mecanismo do Python em cada sistema).
 //!
-//! `~/.config/autostart/br.verkom.VerkomVPN.desktop`, executando o app
-//! escondido (`--hidden`): a janela nao abre no login, so a bandeja.
+//! - Linux: `~/.config/autostart/br.verkom.VerkomVPN.desktop`.
+//! - Windows: valor `VerkomVPN` em `HKCU\Software\Microsoft\Windows\
+//!   CurrentVersion\Run` (Python `windows/autostart.py`).
+//!
+//! Nos dois o app sobe escondido (`--hidden`): so' a bandeja no login.
 //!
 use std::fs;
 use std::io;
@@ -27,6 +30,7 @@ pub const BIN: &str = "verkomvpn-rust";
 pub const ICON: &str = "br.verkom.VerkomVPN";
 
 /// Conteudo exato do arquivo (paridade com o Python).
+#[cfg_attr(windows, allow(dead_code))] // so' o Linux usa o .desktop
 pub fn desktop_content() -> String {
     format!(
         "[Desktop Entry]\n\
@@ -40,6 +44,7 @@ pub fn desktop_content() -> String {
 }
 
 /// Pasta `autostart` sob o home de configuracao (`~/.config/autostart/`).
+#[cfg_attr(windows, allow(dead_code))] // so' o Linux usa o .desktop
 pub fn autostart_dir() -> PathBuf {
     let base = std::env::var("XDG_CONFIG_HOME")
         .ok()
@@ -53,6 +58,7 @@ pub fn autostart_dir() -> PathBuf {
 }
 
 /// Caminho do arquivo `.desktop`.
+#[cfg_attr(windows, allow(dead_code))] // so' o Linux usa o .desktop
 pub fn desktop_file() -> PathBuf {
     autostart_dir().join(format!("{APP_ID}.desktop"))
 }
@@ -66,11 +72,143 @@ pub fn desktop_file_in(config_home: &Path) -> PathBuf {
 }
 
 /// O app esta marcado para iniciar no login?
+#[cfg(not(windows))]
 pub fn enabled() -> bool {
     desktop_file().is_file()
 }
 
+/// O app esta marcado para iniciar no login? (valor na chave Run)
+#[cfg(windows)]
+pub fn enabled() -> bool {
+    win::enabled()
+}
+
+/// Liga/desliga o autostart (chave Run do usuario).
+#[cfg(windows)]
+pub fn set(enabled: bool) -> io::Result<()> {
+    win::set(enabled)
+}
+
+/// Nome do valor na chave Run (a versao de teste tem o seu).
+#[cfg(windows)]
+pub const RUN_VALUE: &str = if cfg!(feature = "teste") {
+    "VerkomVPN Rust (teste)"
+} else {
+    "VerkomVPN"
+};
+
+/// Port de `windows/autostart.py` (winreg) com a API do Win32.
+#[cfg(windows)]
+mod win {
+    use std::io;
+    use std::ptr::{null, null_mut};
+
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE,
+        REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
+
+    const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn err(code: u32) -> io::Error {
+        io::Error::from_raw_os_error(code as i32)
+    }
+
+    /// Python `command()`: `"<exe>" --hidden`.
+    fn command() -> io::Result<String> {
+        let exe = std::env::current_exe()?;
+        Ok(format!("\"{}\" --hidden", exe.display()))
+    }
+
+    pub fn enabled() -> bool {
+        let (path, name) = (wide(RUN_KEY), wide(super::RUN_VALUE));
+        let mut key: HKEY = null_mut();
+        // SAFETY: ponteiros validos ate' o fim da chamada; a chave e' fechada
+        unsafe {
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                path.as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &mut key,
+            ) != ERROR_SUCCESS
+            {
+                return false;
+            }
+            let r = RegQueryValueExW(
+                key,
+                name.as_ptr(),
+                null(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            );
+            RegCloseKey(key);
+            r == ERROR_SUCCESS
+        }
+    }
+
+    pub fn set(on: bool) -> io::Result<()> {
+        let (path, name) = (wide(RUN_KEY), wide(super::RUN_VALUE));
+        let mut key: HKEY = null_mut();
+        // SAFETY: ponteiros validos ate' o fim da chamada; a chave e' fechada
+        unsafe {
+            let r = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                path.as_ptr(),
+                0,
+                null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                null(),
+                &mut key,
+                null_mut(),
+            );
+            if r != ERROR_SUCCESS {
+                return Err(err(r));
+            }
+            let r = if on {
+                match command() {
+                    Ok(cmd) => {
+                        let data = wide(&cmd);
+                        RegSetValueExW(
+                            key,
+                            name.as_ptr(),
+                            0,
+                            REG_SZ,
+                            data.as_ptr().cast(),
+                            (data.len() * 2) as u32,
+                        )
+                    }
+                    Err(e) => {
+                        RegCloseKey(key);
+                        return Err(e);
+                    }
+                }
+            } else {
+                match RegDeleteValueW(key, name.as_ptr()) {
+                    ERROR_FILE_NOT_FOUND => ERROR_SUCCESS,
+                    r => r,
+                }
+            };
+            RegCloseKey(key);
+            if r == ERROR_SUCCESS {
+                Ok(())
+            } else {
+                Err(err(r))
+            }
+        }
+    }
+}
+
 /// Liga/desliga o autostart (grava ou remove o arquivo).
+#[cfg(not(windows))]
 pub fn set(enabled: bool) -> io::Result<()> {
     let path = desktop_file();
     if enabled {
