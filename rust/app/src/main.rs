@@ -591,7 +591,12 @@ fn profile_row<'a>(state: &'a AppState, name: String) -> Element<'a, Message> {
         } else {
             "conectando…"
         };
-        format!("{word} · {}", state.profile_tags(&name))
+        let tags = state.profile_tags(&name);
+        if tags.is_empty() {
+            word.to_string()
+        } else {
+            format!("{word} · {tags}")
+        }
     } else {
         state.profile_tags(&name)
     };
@@ -620,10 +625,15 @@ fn profile_row<'a>(state: &'a AppState, name: String) -> Element<'a, Message> {
         });
     let content = row![
         bar,
-        column![
-            text(name.clone()).size(15),
-            text(sub).size(12).color(pal(dark, "muted"))
-        ]
+        // sem tags, so' o nome (centrado na linha)
+        if sub.is_empty() {
+            column![text(name.clone()).size(15)]
+        } else {
+            column![
+                text(name.clone()).size(15),
+                text(sub).size(12).color(pal(dark, "muted"))
+            ]
+        }
         .spacing(2)
         .width(Length::Fill),
         dot
@@ -822,7 +832,7 @@ fn editor_view<'a>(state: &'a AppState) -> Element<'a, Message> {
                 (e.rows.len() < 10).then_some(Message::EditorRowAdd)
             )],
             checkbox(e.persist)
-                .label("Reconectar se a conexão cair (persistente)")
+                .label("Conexão persistente")
                 .text_size(14)
                 .on_toggle(Message::EditorPersist),
         ]
@@ -1275,7 +1285,7 @@ fn main_view<'a>(state: &'a AppState) -> Element<'a, Message> {
                     .text_size(14)
                     .on_toggle_maybe(remember),
                 checkbox(state.persist)
-                    .label("Reconectar se cair")
+                    .label("Conexão persistente")
                     .text_size(14)
                     .on_toggle_maybe(persist),
             ]

@@ -129,7 +129,7 @@ pub enum Message {
     EditorUser(String),
     /// Editor: campo "Senha" (em branco: perguntar ao conectar).
     EditorPw(String),
-    /// Editor: checkbox "Reconectar se a conexão cair (persistente)".
+    /// Editor: checkbox "Conexão persistente" (reconecta se cair).
     EditorPersist(bool),
     /// Editor: campo "Servidor" do link N.
     EditorRowHost(usize, String),
@@ -568,7 +568,7 @@ impl AppState {
         if !config.path.exists() {
             let _ = config.save(); // cria o arquivo 0600 na primeira execucao
         }
-        let status = format!("{} conexoes.", config.profiles().len());
+        let status = String::new();
         let keyring = keyring_available();
         Self {
             loop_: UiLoop::new(),
@@ -619,7 +619,7 @@ impl AppState {
 
     /// Estado com config controlada (testes e `--screenshots`).
     pub fn with_config(config: Config) -> Self {
-        let status = format!("{} conexoes.", config.profiles().len());
+        let status = String::new();
         Self {
             loop_: UiLoop::new(),
             theme_choice: crate::theme::Choice::from_config(
@@ -1117,17 +1117,14 @@ impl AppState {
     }
 
     /// Segunda linha de cada linha da lista, na mesma ordem dos tags do
-    /// Python (`_reload_list`): N links · persistente · motor · última usada.
+    /// Python (`_reload_list`): persistente · última usada (a quantidade de
+    /// endereços nao aparece: so' interessa no editor).
     pub fn profile_tags(&self, name: &str) -> String {
         let profiles = self.config.profiles();
         let Some(p) = profiles.get(name) else {
             return String::new();
         };
-        let n = p
-            .get("gateways")
-            .and_then(|v| v.as_array())
-            .map_or(0, Vec::len);
-        let mut tags = vec![format!("{n} endereço{}", if n == 1 { "" } else { "s" })];
+        let mut tags: Vec<String> = Vec::new();
         if p.get("persistent")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
@@ -1141,7 +1138,7 @@ impl AppState {
     }
 
     /// Python `_on_row_selected`: espelha usuario, senha (do chaveiro) e
-    /// persistente no cartão de acesso e mostra "N links" no status.
+    /// persistente no cartão de acesso (o status fica limpo).
     fn select_profile(&mut self, name: &str) {
         let Some(p) = self.config.profiles().get(name).cloned() else {
             self.selected = None;
@@ -1155,11 +1152,7 @@ impl AppState {
             .get("persistent")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let n = p
-            .get("gateways")
-            .and_then(|v| v.as_array())
-            .map_or(0, Vec::len);
-        self.status = format!("{name}: {n} endereço{}", if n > 1 { "s" } else { "" });
+        self.status.clear();
     }
 
     /// Botão "Conectar/Desconectar" (Python `_on_connect_clicked`): com
@@ -1435,7 +1428,7 @@ impl AppState {
             self.persist = false;
         }
         let _ = self.config.save(); // Python: `cfg.save()` sem tratamento
-        self.status = format!("{} conexoes.", self.config.profiles().len());
+        self.status = format!("Conexão “{name}” excluída.");
     }
 
     /// Campos do editor: so' tocam quando o editor esta aberto.
@@ -2141,13 +2134,10 @@ mod tests {
     fn profile_tags_match_the_python_order() {
         let tmp = tempfile::tempdir().unwrap();
         let st = AppState::with_config(config_many(tmp.path()));
-        assert_eq!(
-            st.profile_tags("alfa"),
-            "1 endereço · persistente · última usada"
-        );
+        assert_eq!(st.profile_tags("alfa"), "persistente · última usada");
         // motor diferente do padrao (openconnect) entra no meio, como no Python
-        assert_eq!(st.profile_tags("Beta"), "1 endereço");
-        assert_eq!(st.profile_tags("Zeta"), "1 endereço");
+        assert_eq!(st.profile_tags("Beta"), "");
+        assert_eq!(st.profile_tags("Zeta"), "");
     }
 
     #[test]
@@ -2159,11 +2149,11 @@ mod tests {
         assert_eq!(st.user_field, "b2");
         assert_eq!(st.pw_field, ""); // chaveiro desativado no teste
         assert!(!st.persist);
-        assert_eq!(st.status, "Beta: 1 endereço");
+        assert_eq!(st.status, "");
         st.apply(Message::ProfileSelected("alfa".into()));
         assert_eq!(st.selected.as_deref(), Some("alfa"));
         assert!(st.persist);
-        assert_eq!(st.status, "alfa: 1 endereço");
+        assert_eq!(st.status, "");
         // desconhecido: a selecao cai
         st.apply(Message::ProfileSelected("Outro".into()));
         assert!(st.selected.is_none());
@@ -2562,7 +2552,7 @@ mod tests {
         assert!(st.config.profiles().is_empty());
         assert!(st.last_profile().is_none());
         assert!(st.selected.is_none());
-        assert_eq!(st.status, "0 conexoes.");
+        assert!(st.status.contains("excluída"), "{}", st.status);
     }
 
     /// "Excluir" sem selecao avisa (Python `_delete_selected`).
