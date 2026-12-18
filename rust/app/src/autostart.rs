@@ -6,6 +6,8 @@
 //!
 //! Nos dois o app sobe escondido (`--hidden`): so' a bandeja no login.
 //!
+// so' o .desktop do Linux (e os testes dele) mexem em arquivo
+#[cfg(any(not(windows), test))]
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
