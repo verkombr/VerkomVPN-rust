@@ -2,8 +2,8 @@
 //! `windows/service.py`): o `windows-service` (MIT) registra a entrada no
 //! SCM; aqui reportamos status e traduzimos Stop.
 //!
-//!     SvcStop  -> reporta StopPending + `Server.stop`
-//!     SvcDoRun -> log de inicio + `Server.run` (bloqueia ate parar)
+//! - `SvcStop`: reporta StopPending + `Server.stop`
+//! - `SvcDoRun`: log de inicio + `Server.run` (bloqueia ate parar)
 
 use std::ffi::OsString;
 use std::sync::{Arc, Mutex};

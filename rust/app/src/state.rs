@@ -1651,6 +1651,7 @@ mod tests {
     use serde_json::json;
     use std::time::Duration;
     use verkomvpn_core::session::Ui;
+    #[cfg(not(windows))]
     use verkomvpn_core::ENGINE_OPENCONNECT;
 
     fn config_with_profile(dir: &std::path::Path) -> Config {
