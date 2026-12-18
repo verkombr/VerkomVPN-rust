@@ -217,6 +217,9 @@ jobs:
           & "build\windows\stage\service\VerkomVPN-Service.exe" --selftest
           if ($LASTEXITCODE -ne 0) { throw "autoteste do servico falhou (codigo $LASTEXITCODE)" }
       # O servico Rust e so' pipe (RUST-PORT 3.3): nao ha variante conpty
+      - name: Compilar o teste de ponta a ponta do app
+        working-directory: rust
+        run: cargo test --release -p verkomvpn-app --target x86_64-pc-windows-msvc --no-run
       - name: Teste de ponta a ponta do servico instalado
         run: |
           $svc = "build\windows\stage\service\VerkomVPN-Service.exe"
@@ -225,6 +228,9 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "instalacao do servico falhou" }
             python "packaging\windows\e2e_service.py" "pipe"
             if ($LASTEXITCODE -ne 0) { throw "e2e_service.py falhou" }
+            # o app Rust (sessao + backend + pin) pelo mesmo servico
+            python "packaging\windows\e2e_app.py"
+            if ($LASTEXITCODE -ne 0) { throw "e2e_app.py falhou" }
           } finally {
             # desinstala SEMPRE (tambem em caso de falha) e mostra o log
             & $svc --uninstall | Out-Null

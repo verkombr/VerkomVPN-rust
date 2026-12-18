@@ -394,7 +394,7 @@ impl std::error::Error for ProbeError {}
 
 type Probe = verkomvpn_core::session::Probe;
 
-fn tls_probe() -> Arc<Probe> {
+pub(crate) fn tls_probe() -> Arc<Probe> {
     Arc::new(
         |host, port| -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
             verkomvpn_core::cert::get_server_cert(host, port, PROBE_TIMEOUT).map_err(|e| {
