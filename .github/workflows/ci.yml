@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Rodar a mao (Actions > CI > Run workflow): tambem gera as capturas de
+  # tela (screenshots-rust-linux/-windows), que no push nao rodam.
+  workflow_dispatch:
   # Release (.deb, instalador, SignPath) e o item 5 do RUST-PORT.md §7:
   # entra quando o Rust substituir o Python no repositório verkombr/VerkomVPN.
 
@@ -337,7 +340,11 @@ jobs:
   # Capturas da janela do app Rust nos dois temas (desconectado, conectado,
   # editor), para comparar com as da versao Python antes da troca.
   # ICED_BACKEND=tiny-skia: desenho por software, igual em qualquer maquina.
+  # Capturas de tela: so' quando rodado a mao (workflow_dispatch). O
+  # visual e' conferido localmente antes de cada patch; aqui ficam para
+  # uma conferencia do Windows quando for preciso.
   captures-linux:
+    if: github.event_name == 'workflow_dispatch'
     needs: linux
     runs-on: ubuntu-latest
     permissions:
@@ -373,6 +380,7 @@ jobs:
           if-no-files-found: error
 
   captures-windows:
+    if: github.event_name == 'workflow_dispatch'
     needs: windows
     runs-on: windows-latest
     permissions:

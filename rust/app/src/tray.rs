@@ -288,12 +288,20 @@ mod win {
     //! Icone na area de notificacao (Python: `QSystemTrayIcon`). O
     //! tray-icon cria uma janela oculta na thread que o constroi; essa
     //! thread precisa de um loop de mensagens do Win32, entao ela e' nossa:
-    //! roda o `GetMessageW` e, quando a UI publica um snapshot novo
-    //! (`WM_SYNC`), refaz menu, icone e dica.
+    //! despacha as mensagens e, quando a UI publica um snapshot novo,
+    //! refaz menu, icone e dica.
+    //!
+    //! Os pedidos da UI ("mudou", "encerrar") vao por flags atomicas, nao
+    //! por mensagem de thread: o Windows descarta `PostThreadMessageW`
+    //! enquanto a thread esta' num laco modal (o menu aberto) — o "Sair"
+    //! do menu perdia o encerramento e o app travava esperando a bandeja.
+    //! A mensagem so' acorda a thread; sem ela, a thread confere as flags
+    //! a cada 200 ms.
 
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
-    use std::thread::JoinHandle;
+    use std::time::Duration;
 
     use tray_icon::menu::{IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
     use tray_icon::{
@@ -301,16 +309,23 @@ mod win {
     };
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW, TranslateMessage, MSG,
-        PM_NOREMOVE, WM_APP, WM_QUIT, WM_USER,
+        DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, PostThreadMessageW,
+        TranslateMessage, MSG, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, WM_APP, WM_QUIT, WM_USER,
     };
 
     use super::{entries, Data, Entry};
     use crate::loop_::Loop as UiLoop;
     use crate::state::Message;
 
-    /// "O snapshot mudou": refazer menu/icone/dica.
-    const WM_SYNC: u32 = WM_APP + 1;
+    /// So' acorda a thread (o pedido de verdade esta' nas flags).
+    const WM_WAKE: u32 = WM_APP + 1;
+
+    /// Pedidos da UI para a thread da bandeja.
+    #[derive(Default)]
+    struct Flags {
+        sync: AtomicBool,
+        quit: AtomicBool,
+    }
 
     /// Mensagens de cada item do menu (o muda devolve so' o id).
     type Actions = Arc<Mutex<HashMap<String, Vec<Message>>>>;
@@ -318,8 +333,19 @@ mod win {
     /// Alca do app: snapshot compartilhado + a thread da bandeja.
     pub struct Tray {
         data: Arc<Mutex<Data>>,
+        flags: Arc<Flags>,
         thread_id: u32,
-        join: Option<JoinHandle<()>>,
+        /// Avisa quando a thread terminou (o "Sair" espera no maximo 2 s).
+        done: mpsc::Receiver<()>,
+    }
+
+    impl Tray {
+        fn wake(&self) {
+            // SAFETY: so' posta uma mensagem para a fila da thread
+            unsafe {
+                PostThreadMessageW(self.thread_id, WM_WAKE, 0, 0);
+            }
+        }
     }
 
     impl Tray {
@@ -329,39 +355,40 @@ mod win {
             if *g != d {
                 *g = d;
                 drop(g);
-                // SAFETY: so' posta uma mensagem para a fila da thread
-                unsafe {
-                    PostThreadMessageW(self.thread_id, WM_SYNC, 0, 0);
-                }
+                self.flags.sync.store(true, Ordering::SeqCst);
+                self.wake();
             }
         }
 
-        /// Encerra o loop da thread (o icone some com o `TrayIcon`).
-        pub fn shutdown(mut self) {
-            // SAFETY: so' posta uma mensagem para a fila da thread
-            unsafe {
-                PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
-            }
-            if let Some(j) = self.join.take() {
-                let _ = j.join();
-            }
+        /// Encerra a thread (o icone some com o `TrayIcon`). Nunca trava o
+        /// "Sair": espera no maximo 2 s e segue (o processo vai terminar).
+        pub fn shutdown(self) {
+            self.flags.quit.store(true, Ordering::SeqCst);
+            self.wake();
+            let _ = self.done.recv_timeout(Duration::from_secs(2));
         }
     }
 
     /// Sobe a thread da bandeja; volta quando o icone ja' existe (ou falhou).
     pub fn spawn(loop_: Arc<UiLoop>) -> Result<Tray, String> {
         let data = Arc::new(Mutex::new(Data::default()));
+        let flags = Arc::new(Flags::default());
         let (tx, rx) = mpsc::channel::<Result<u32, String>>();
-        let d2 = data.clone();
-        let join = std::thread::Builder::new()
+        let (done_tx, done) = mpsc::channel::<()>();
+        let (d2, f2) = (data.clone(), flags.clone());
+        std::thread::Builder::new()
             .name("bandeja".into())
-            .spawn(move || run(loop_, d2, tx))
+            .spawn(move || {
+                run(loop_, d2, f2, tx);
+                let _ = done_tx.send(());
+            })
             .map_err(|e| e.to_string())?;
         let thread_id = rx.recv().map_err(|e| e.to_string())??;
         Ok(Tray {
             data,
+            flags,
             thread_id,
-            join: Some(join),
+            done,
         })
     }
 
@@ -424,7 +451,12 @@ mod win {
         (menu, map)
     }
 
-    fn run(loop_: Arc<UiLoop>, data: Arc<Mutex<Data>>, tx: mpsc::Sender<Result<u32, String>>) {
+    fn run(
+        loop_: Arc<UiLoop>,
+        data: Arc<Mutex<Data>>,
+        flags: Arc<Flags>,
+        tx: mpsc::Sender<Result<u32, String>>,
+    ) {
         // SAFETY: chamadas Win32 sem ponteiros guardados; o MSG e' local
         let thread_id = unsafe { GetCurrentThreadId() };
         let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -486,24 +518,36 @@ mod win {
         };
         let _ = tx.send(Ok(thread_id));
 
-        loop {
-            // SAFETY: MSG local; GetMessageW devolve 0 no WM_QUIT e -1 no erro
-            let r = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
-            if r == 0 || r == -1 {
+        'outer: loop {
+            // espera mensagem ou 200 ms (confere as flags mesmo se o
+            // "acorda" se perdeu num laco modal)
+            // SAFETY: sem handles; MSG local
+            unsafe {
+                MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 200, QS_ALLINPUT);
+            }
+            // SAFETY: MSG local; PeekMessageW so' le' a fila desta thread
+            while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                if msg.message == WM_QUIT {
+                    break 'outer;
+                }
+                if msg.hwnd.is_null() && msg.message == WM_WAKE {
+                    continue;
+                }
+                unsafe {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            if flags.quit.load(Ordering::SeqCst) {
                 break;
             }
-            if msg.hwnd.is_null() && msg.message == WM_SYNC {
+            if flags.sync.swap(false, Ordering::SeqCst) {
                 let snap = data.lock().unwrap().clone();
                 let (menu, map) = build(&snap);
                 *actions.lock().unwrap() = map;
                 tray.set_menu(Some(Box::new(menu)));
                 let _ = tray.set_icon(icon(&snap.icon));
                 let _ = tray.set_tooltip(Some(tooltip(&snap)));
-                continue;
-            }
-            unsafe {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
             }
         }
         drop(tray);
