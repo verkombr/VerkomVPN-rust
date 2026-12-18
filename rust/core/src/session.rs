@@ -207,7 +207,7 @@ impl Session {
                 return;
             }
         }
-        self.ui.status("Procurando link online…");
+        self.ui.status("Procurando endereço online…");
         let s = self.clone();
         std::thread::Builder::new()
             .name("verkomvpn-probe".into())
@@ -282,7 +282,7 @@ impl Session {
         }
         if persistent && ever {
             self.ui.status(&format!(
-                "Nenhum link online. Tentando de novo em {OFFLINE_RETRY}s…"
+                "Nenhum endereço online. Tentando de novo em {OFFLINE_RETRY}s…"
             ));
             let s = self.clone();
             self.inner.lock().unwrap().timer = Some(
@@ -290,7 +290,7 @@ impl Session {
                     .call_later(OFFLINE_RETRY, Box::new(move || s.probe_from(0))),
             );
         } else {
-            self.stop(&format!("Nenhum link online para {name}."));
+            self.stop(&format!("Nenhum endereço online para {name}."));
         }
     }
 
@@ -388,7 +388,7 @@ impl Session {
             Ok(handle) => {
                 self.inner.lock().unwrap().handle = Some(Arc::from(handle));
                 self.ui
-                    .status(&format!("Autenticando — {name} (link {})…", idx + 1));
+                    .status(&format!("Autenticando — {name} (endereço {})…", idx + 1));
                 self.ui.changed(self.clone());
             }
             Err(e) => {
@@ -493,11 +493,13 @@ impl Session {
                 ""
             };
             self.ui.status(&format!(
-                "✅ Conectado — {name} (link {idx}){extra}",
+                "✅ Conectado — {name} (endereço {idx}){extra}",
                 idx = idx + 1
             ));
-            self.ui
-                .notify("VPN conectada", &format!("{name} pelo link {}", idx + 1));
+            self.ui.notify(
+                "VPN conectada",
+                &format!("{name} pelo endereço {}", idx + 1),
+            );
             self.ui.changed(self.clone());
         } else if prompts::is_auth_failure(line) {
             st.auth_failed = true;
@@ -579,7 +581,7 @@ impl Session {
             }
             Decision::Retry(secs) => {
                 self.ui.status(&format!(
-                    "Nenhum link funcionou. Tentando de novo em {secs}s…"
+                    "Nenhum endereço funcionou. Tentando de novo em {secs}s…"
                 ));
                 let s = self.clone();
                 self.inner.lock().unwrap().timer = Some(
@@ -1100,7 +1102,7 @@ mod tests {
         assert!(c
             .ui
             .statuses()
-            .contains(&"✅ Conectado — Cliente (link 1)".to_string()));
+            .contains(&"✅ Conectado — Cliente (endereço 1)".to_string()));
         for st in c.ui.statuses() {
             assert!(!st.contains("a.com"));
         }

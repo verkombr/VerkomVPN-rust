@@ -9,6 +9,7 @@
 //! menu da bandeja e que encerra de verdade. `--hidden` inicia sem
 //! mostrar a janela (autostart). `--version` sai antes de abrir janela.
 
+mod anim;
 mod autostart;
 mod backend;
 #[cfg(not(windows))]
@@ -30,14 +31,15 @@ mod winclient;
 mod winsecrets;
 
 use iced::alignment::Vertical;
-use iced::widget::{
-    checkbox, column, combo_box, container, scrollable, space, text, tooltip, MouseArea,
-};
+use iced::widget::{button, checkbox, column, container, row, scrollable, space, text, tooltip};
 use iced::window;
-use iced::{border, Alignment, Background, Color, Element, Font, Length, Size, Subscription, Task};
+use iced::{
+    border, Alignment, Background, Color, Element, Font, Length, Padding, Size, Subscription, Task,
+    Vector,
+};
 
+use anim::Screen;
 use state::{AppState, Message};
-use verkomvpn_core::engine_label;
 
 fn main() -> iced::Result {
     // `--version` sai antes de abrir qualquer janela
@@ -149,6 +151,10 @@ fn update(state: &mut AppState, message: Message) -> Task<Message> {
     };
     state.pump_once(message);
     state.sync_tray();
+    // menu/dialogo/tela mudou? a animacao comeca agora
+    state
+        .anims
+        .observe(state.menu_open, dialog_kind(state), screen_of(state));
     if !state.shots_queue.is_empty() {
         let evs: Vec<_> = std::mem::take(&mut state.shots_queue);
         return Task::batch(
@@ -197,15 +203,49 @@ fn update(state: &mut AppState, message: Message) -> Task<Message> {
 /// Fonte unica de despertos: tick do loop, janela aberta/eventos e o
 /// tema do sistema (para a opcao "Sistema").
 fn subscription(state: &AppState) -> Subscription<Message> {
+    let frames = if state.anims.running() {
+        window::frames().map(Message::Frame)
+    } else {
+        Subscription::none()
+    };
     Subscription::batch([
         state.loop_.tick_subscription(),
         window::open_events().map(Message::WindowOpened),
         window::events().map(|(id, event)| Message::WindowEvent(id, event)),
         iced::system::theme_changes().map(Message::SystemTheme),
+        frames,
     ])
 }
 
-/// Cor da paleta do core (fonte unica: `theme.py` do Python).
+/// Qual tela ocupa a janela (para a animacao de troca).
+fn screen_of(state: &AppState) -> Screen {
+    if state.editor.is_some() {
+        Screen::Editor
+    } else if state.settings.is_some() {
+        Screen::Settings
+    } else {
+        Screen::Main
+    }
+}
+
+/// Qual dialogo esta' por cima (prioridade: certificado > token >
+/// excluir > sobre > atualizado).
+fn dialog_kind(state: &AppState) -> Option<u8> {
+    if state.cert.is_some() {
+        Some(1)
+    } else if state.token.is_some() {
+        Some(2)
+    } else if state.delete_confirm.is_some() {
+        Some(3)
+    } else if state.about_open {
+        Some(4)
+    } else if state.update_done.is_some() {
+        Some(5)
+    } else {
+        None
+    }
+}
+
 /// Logo do cabecalho (pixels RGBA 64x64 gerados do icone do projeto, para
 /// nao precisar de decodificador de PNG).
 fn logo() -> iced::widget::image::Handle {
@@ -220,46 +260,97 @@ fn logo() -> iced::widget::image::Handle {
     .clone()
 }
 
+/// Cor da paleta do core (fonte unica: `theme.py` do Python).
+fn pal(dark: bool, key: &str) -> Color {
+    crate::theme::color(dark, key)
+}
+
+/// Largura dos rotulos dos formularios (os campos ficam alinhados).
+const LABEL_W: f32 = 64.0;
+
 /// Campo de texto no visual do app (Python: entry branco, borda cinza,
 /// borda na cor da marca com foco; apagado quando desativado).
 fn field<'a>(dark: bool, placeholder: &str, value: &str) -> iced::widget::TextInput<'a, Message> {
     use iced::widget::text_input::{Status, Style};
-    iced::widget::text_input(placeholder, value).style(move |_, status| {
-        let focused = matches!(status, Status::Focused { .. });
-        let disabled = matches!(status, Status::Disabled);
-        Style {
-            background: Background::Color(pal(
-                dark,
-                if disabled {
-                    "input_disabled"
+    iced::widget::text_input(placeholder, value)
+        .padding(8)
+        .style(move |_, status| {
+            let focused = matches!(status, Status::Focused { .. });
+            let hovered = matches!(status, Status::Hovered);
+            let disabled = matches!(status, Status::Disabled);
+            Style {
+                background: Background::Color(pal(
+                    dark,
+                    if disabled {
+                        "input_disabled"
+                    } else {
+                        "input_bg"
+                    },
+                )),
+                border: border::rounded(8).width(1).color(if focused {
+                    pal(dark, "brand")
+                } else if hovered {
+                    pal(dark, "muted")
                 } else {
-                    "input_bg"
-                },
-            )),
-            border: border::rounded(8)
-                .width(1)
-                .color(pal(dark, if focused { "brand" } else { "input_border" })),
-            icon: pal(dark, "muted"),
-            placeholder: pal(dark, "faint"),
-            value: pal(dark, if disabled { "faint" } else { "text" }),
-            selection: pal(dark, "selection_text_bg"),
-        }
-    })
+                    pal(dark, "input_border")
+                }),
+                icon: pal(dark, "muted"),
+                placeholder: pal(dark, "faint"),
+                value: pal(dark, if disabled { "faint" } else { "text" }),
+                selection: pal(dark, "selection_text_bg"),
+            }
+        })
 }
 
-fn pal(dark: bool, key: &str) -> Color {
-    crate::theme::color(dark, key)
+/// Linha "Rotulo  [campo]" dos formularios.
+fn form_row<'a>(
+    dark: bool,
+    label: &'a str,
+    input: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    row![
+        text(label)
+            .size(13)
+            .color(pal(dark, "muted"))
+            .width(Length::Fixed(LABEL_W)),
+        input.into()
+    ]
+    .spacing(10)
+    .align_y(Vertical::Center)
+    .into()
 }
 
 /// Cartao com fundo da paleta (Python: classe `card`).
 fn card<'a, M: 'a>(content: impl Into<Element<'a, M>>, dark: bool) -> Element<'a, M> {
     container(content)
-        .padding(12)
+        .padding(14)
+        .width(Length::Fill)
         .style(move |_| iced::widget::container::Style {
             background: Some(Background::Color(pal(dark, "card"))),
-            border: border::rounded(10),
+            border: border::rounded(12).width(1).color(pal(dark, "border")),
             ..Default::default()
         })
+        .into()
+}
+
+/// Cartao com titulo (telas de editor e configurações).
+fn section<'a>(
+    dark: bool,
+    title: &'a str,
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    card(
+        column![text(title).size(15), content.into()].spacing(10),
+        dark,
+    )
+}
+
+/// Texto de ajuda (cinza, quebra linha).
+fn hint<'a>(dark: bool, t: impl text::IntoFragment<'a>) -> Element<'a, Message> {
+    text(t)
+        .size(12)
+        .color(pal(dark, "muted"))
+        .width(Length::Fill)
         .into()
 }
 
@@ -272,7 +363,7 @@ fn pill(state: &AppState) -> Element<'_, Message> {
         Some(_) => ("pill_busy_bg", "pill_busy_fg", "Conectando…"),
     };
     let (bgc, fgc) = (pal(dark, bg), pal(dark, fg));
-    container(text(format!("●  {txt}")).size(13).color(fgc))
+    container(text(format!("●  {txt}")).size(12).color(fgc))
         .padding([4, 12])
         .style(move |_| iced::widget::container::Style {
             background: Some(Background::Color(bgc)),
@@ -282,41 +373,210 @@ fn pill(state: &AppState) -> Element<'_, Message> {
         .into()
 }
 
-/// Botao pequeno dos dialogos (token/certificado).
-fn small_button(
-    label: &str,
-    bg: Color,
-    fg: Color,
-    line: Color,
-    msg: Message,
-) -> Element<'_, Message> {
-    let el = container(text(label).size(13).color(fg))
+/// Aparencia dos botoes (todos com retorno ao passar o mouse e ao clicar).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Cor da marca ("Conectar", "Salvar", "Enviar").
+    Primary,
+    /// Cinza com borda ("Cancelar", "+ Nova", "Editar").
+    Neutral,
+    /// Neutro com texto vermelho ("Excluir").
+    Danger,
+    /// Vermelho cheio (confirmar exclusao).
+    DangerSolid,
+    /// Sem fundo ate' passar o mouse (itens do menu, ☰, ↑ ↓ ✕).
+    Ghost,
+    /// "Desconectar" (classe `stop` do Python).
+    Stop,
+    /// Opcao marcada de um grupo (tema escolhido).
+    Selected,
+}
+
+/// Mistura duas cores (`t` = 0 → `a`, 1 → `b`).
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    Color {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+}
+
+fn button_style(dark: bool, kind: Kind, status: button::Status) -> button::Style {
+    use button::Status as S;
+    let hovered = matches!(status, S::Hovered);
+    let pressed = matches!(status, S::Pressed);
+    let disabled = matches!(status, S::Disabled);
+    let line = pal(dark, "border");
+    let (mut bg, fg, mut edge) = match kind {
+        Kind::Primary | Kind::Selected => (
+            if hovered || pressed {
+                pal(dark, "brand_hover")
+            } else {
+                pal(dark, "brand")
+            },
+            Color::WHITE,
+            Color::TRANSPARENT,
+        ),
+        Kind::Stop => (
+            if hovered || pressed {
+                pal(dark, "stop_hover")
+            } else {
+                pal(dark, "stop_bg")
+            },
+            Color::WHITE,
+            Color::TRANSPARENT,
+        ),
+        Kind::DangerSolid => (
+            if hovered || pressed {
+                mix(pal(dark, "error"), Color::BLACK, 0.15)
+            } else {
+                pal(dark, "error")
+            },
+            Color::WHITE,
+            Color::TRANSPARENT,
+        ),
+        Kind::Neutral => (
+            if hovered || pressed {
+                pal(dark, "hover")
+            } else {
+                pal(dark, "card")
+            },
+            pal(dark, "text"),
+            line,
+        ),
+        Kind::Danger => (
+            if hovered || pressed {
+                pal(dark, "danger_bg")
+            } else {
+                pal(dark, "card")
+            },
+            pal(dark, "danger_fg"),
+            if hovered || pressed {
+                pal(dark, "danger_border")
+            } else {
+                line
+            },
+        ),
+        Kind::Ghost => (
+            if hovered || pressed {
+                pal(dark, "hover")
+            } else {
+                Color::TRANSPARENT
+            },
+            pal(dark, "text"),
+            Color::TRANSPARENT,
+        ),
+    };
+    if pressed {
+        // um tom a mais no clique (retorno imediato)
+        bg = mix(bg, pal(dark, "text"), 0.06);
+    }
+    let fg = if disabled {
+        bg = if kind == Kind::Ghost {
+            Color::TRANSPARENT
+        } else {
+            pal(dark, "card")
+        };
+        edge = if kind == Kind::Ghost {
+            Color::TRANSPARENT
+        } else {
+            line
+        };
+        pal(dark, "faint")
+    } else {
+        fg
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: fg,
+        border: border::rounded(8).width(1).color(edge),
+        shadow: iced::Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Botao de texto. Sem `msg` = desativado.
+fn btn<'a>(dark: bool, kind: Kind, label: &'a str, msg: Option<Message>) -> Element<'a, Message> {
+    button(text(label).size(13))
         .padding([6, 14])
-        .style(move |_| iced::widget::container::Style {
-            background: Some(Background::Color(bg)),
-            border: border::rounded(8).width(1).color(line),
-            ..Default::default()
-        });
-    MouseArea::new(el).on_press(msg).into()
+        .on_press_maybe(msg)
+        .style(move |_, st| button_style(dark, kind, st))
+        .into()
+}
+
+/// Dica ao passar o mouse, no visual do app.
+fn tip<'a>(
+    dark: bool,
+    content: impl Into<Element<'a, Message>>,
+    label: &'a str,
+    pos: tooltip::Position,
+) -> Element<'a, Message> {
+    tooltip(
+        content,
+        container(text(label).size(12).color(pal(dark, "tooltip_fg")))
+            .padding([4, 8])
+            .style(move |_| iced::widget::container::Style {
+                background: Some(Background::Color(pal(dark, "tooltip_bg"))),
+                border: border::rounded(6),
+                ..Default::default()
+            }),
+        pos,
+    )
+    .gap(4)
+    .into()
+}
+
+/// Botao pequeno com dica (cabecalho do cartao "Conexões").
+fn tiny_button<'a>(
+    dark: bool,
+    label: &'a str,
+    kind: Kind,
+    hint_text: &'a str,
+    msg: Option<Message>,
+) -> Element<'a, Message> {
+    let b = button(text(label).size(13))
+        .padding([5, 12])
+        .on_press_maybe(msg)
+        .style(move |_, st| button_style(dark, kind, st));
+    tip(dark, b, hint_text, tooltip::Position::Bottom)
+}
+
+/// Botao de icone (↑ ↓ ✕ ☰) com dica. Sem `msg` = desativado.
+fn icon_button<'a>(
+    dark: bool,
+    glyph: &'a str,
+    hint_text: &'a str,
+    msg: Option<Message>,
+) -> Element<'a, Message> {
+    let b = button(
+        container(text(glyph).size(15))
+            .width(Length::Fixed(18.0))
+            .align_x(Alignment::Center),
+    )
+    .padding([4, 7])
+    .on_press_maybe(msg)
+    .style(move |_, st| button_style(dark, Kind::Ghost, st));
+    tip(dark, b, hint_text, tooltip::Position::Bottom)
 }
 
 /// Botao principal: "Conectar" (marca) ou "Desconectar" (cinza, classe `stop`).
 fn main_button(state: &AppState, dark: bool) -> Element<'_, Message> {
-    let (label, bg) = if state.session.is_some() {
-        ("Desconectar", pal(dark, "stop_bg"))
+    let (label, kind) = if state.session.is_some() {
+        ("Desconectar", Kind::Stop)
     } else {
-        ("Conectar", pal(dark, "brand"))
+        ("Conectar", Kind::Primary)
     };
-    let el = container(text(label).size(15).color(Color::WHITE))
-        .width(Length::Fill)
-        .align_x(Alignment::Center)
-        .padding(10)
-        .style(move |_| iced::widget::container::Style {
-            background: Some(Background::Color(bg)),
-            border: border::rounded(8),
-            ..Default::default()
-        });
-    MouseArea::new(el).on_press(Message::ConnectClicked).into()
+    button(
+        container(text(label).size(15))
+            .width(Length::Fill)
+            .align_x(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding(11)
+    .on_press(Message::ConnectClicked)
+    .style(move |_, st| button_style(dark, kind, st))
+    .into()
 }
 
 /// Linha da lista de conexoes (Python `_reload_list`): nome + tags em
@@ -348,121 +608,106 @@ fn profile_row<'a>(state: &'a AppState, name: String) -> Element<'a, Message> {
     }
     .width(16);
 
-    let (bgc, line) = (
-        pal(dark, if selected { "selected_bg" } else { "card" }),
-        pal(
-            dark,
-            if selected {
-                "selected_border"
-            } else {
-                "border"
-            },
-        ),
-    );
     // Python: barra de 4 px na cor da marca a esquerda da linha selecionada
     let brand = pal(dark, "brand");
     let bar = container(space::Space::new())
         .width(4)
-        .height(26)
+        .height(28)
         .style(move |_| iced::widget::container::Style {
             background: selected.then_some(Background::Color(brand)),
             border: border::rounded(2),
             ..Default::default()
         });
-    let el = container(
-        iced::widget::row![
-            bar,
-            iced::widget::column![
-                text(name.clone()).size(15),
-                text(sub).size(12).color(pal(dark, "muted"))
-            ]
-            .spacing(2)
-            .width(Length::Fill),
-            dot
+    let content = row![
+        bar,
+        column![
+            text(name.clone()).size(15),
+            text(sub).size(12).color(pal(dark, "muted"))
         ]
-        .spacing(8)
-        .align_y(Vertical::Center),
-    )
-    .width(Length::Fill)
-    .padding([6, 10])
-    .style(move |_| iced::widget::container::Style {
-        background: Some(Background::Color(bgc)),
-        border: border::rounded(8).color(line),
-        ..Default::default()
-    });
+        .spacing(2)
+        .width(Length::Fill),
+        dot
+    ]
+    .spacing(10)
+    .align_y(Vertical::Center);
 
     // Python: com sessao ativa a lista e insensivel
-    if state.session.is_some() {
-        el.into()
-    } else {
-        MouseArea::new(el)
-            .on_press(Message::ProfileSelected(name.to_string()))
-            .into()
+    let msg = state
+        .session
+        .is_none()
+        .then(|| Message::ProfileSelected(name.to_string()));
+    button(content)
+        .width(Length::Fill)
+        .padding([7, 10])
+        .on_press_maybe(msg)
+        .style(move |_, st| {
+            use button::Status as S;
+            let hover = matches!(st, S::Hovered | S::Pressed);
+            let (bg, line) = if selected {
+                (pal(dark, "selected_bg"), pal(dark, "selected_border"))
+            } else if hover {
+                (pal(dark, "hover"), pal(dark, "border"))
+            } else {
+                (pal(dark, "card"), pal(dark, "border"))
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: pal(dark, "text"),
+                border: border::rounded(9).width(1).color(line),
+                shadow: iced::Shadow::default(),
+                snap: true,
+            }
+        })
+        .into()
+}
+
+/// Linha "Cancelar  Salvar" alinhada a direita.
+fn actions<'a>(buttons: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+    let mut r = row![space::horizontal()].spacing(8);
+    for b in buttons {
+        r = r.push(b);
     }
+    r.into()
 }
 
-/// Botao rotulado pequeno (Python: classes `small`/`small-danger` +
-/// tooltip). Sem `msg` = desativado (Python `set_sensitive(false)`).
-fn tiny_button<'a>(
-    dark: bool,
-    label: &'a str,
-    bg_key: &str,
-    fg_key: &str,
-    tip: &'a str,
-    msg: Option<Message>,
+/// Tela inteira (editor/configurações): conteudo com rolagem, botoes
+/// fixos no rodape e o deslize de entrada.
+fn screen<'a>(
+    state: &'a AppState,
+    content: Element<'a, Message>,
+    footer: Element<'a, Message>,
 ) -> Element<'a, Message> {
-    let (fgc, bgc) = match msg {
-        Some(_) => (pal(dark, fg_key), pal(dark, bg_key)),
-        None => (pal(dark, "faint"), pal(dark, "card")),
-    };
-    let el = container(text(label).size(13).color(fgc))
-        .padding([5, 12])
+    let dark = state.dark();
+    let off = state.anims.screen_offset();
+    let body = scrollable(container(content).padding(Padding {
+        top: 14.0,
+        right: 18.0,
+        bottom: 18.0,
+        left: 18.0,
+    }))
+    // barra fina por cima, na margem da direita (nao empurra os cartoes)
+    .direction(iced::widget::scrollable::Direction::Vertical(
+        iced::widget::scrollable::Scrollbar::new()
+            .width(6)
+            .scroller_width(6)
+            .margin(5),
+    ))
+    .height(Length::Fill);
+    let bar = container(footer)
+        .width(Length::Fill)
+        .padding([10, 18])
         .style(move |_| iced::widget::container::Style {
-            background: Some(Background::Color(bgc)),
-            border: border::rounded(8).width(1).color(pal(dark, "border")),
+            background: Some(Background::Color(pal(dark, "card"))),
+            border: border::width(1).color(pal(dark, "border")),
             ..Default::default()
         });
-    let el = match msg {
-        Some(m) => MouseArea::new(el).on_press(m),
-        None => MouseArea::new(el), // desativado: sem acao
-    };
-    tooltip(el, text(tip).size(12), iced::widget::tooltip::Position::Top).into()
+    iced::widget::float(column![body, bar])
+        .translate(move |_, _| Vector::new(off, 0.0))
+        .into()
 }
 
-/// Botao de icone das linhas de link (Python: `icon-btn` + tooltip).
-/// Sem `msg` = desativado (Python `set_sensitive(false)`).
-fn icon_button<'a>(
-    dark: bool,
-    glyph: &'a str,
-    tip: &'a str,
-    msg: Option<Message>,
-) -> Element<'a, Message> {
-    let (fgc, bgc) = match msg {
-        Some(_) => (pal(dark, "text"), pal(dark, "hover")),
-        None => (pal(dark, "faint"), pal(dark, "card")),
-    };
-    let el = container(text(glyph).size(14).color(fgc))
-        .padding([4, 8])
-        .style(move |_| iced::widget::container::Style {
-            background: Some(Background::Color(bgc)),
-            border: border::rounded(6).color(pal(dark, "border")),
-            ..Default::default()
-        });
-    let el = match msg {
-        Some(m) => MouseArea::new(el).on_press(m),
-        None => MouseArea::new(el), // desativado: sem acao
-    };
-    tooltip(
-        el,
-        text(tip).size(12),
-        iced::widget::tooltip::Position::Bottom,
-    )
-    .into()
-}
-
-/// Editor de conexao (Python `_edit_profile`): modal que ocupa a
-/// janela — nome/usuario/senha/motor + links Principal/Reserva com
-/// ↑/↓/✕ e o checkbox persistente. "Salvar" valida no estado.
+/// Editor de conexao (Python `_edit_profile`): tela propria com nome,
+/// usuário e senha + os endereços (principal e reservas) com ↑/↓/✕.
 fn editor_view<'a>(state: &'a AppState) -> Element<'a, Message> {
     let dark = state.dark();
     let e = state
@@ -475,175 +720,116 @@ fn editor_view<'a>(state: &'a AppState) -> Element<'a, Message> {
         "Nova conexão"
     };
 
-    // motor: o dropdown mostra os ROTULOS (Python `ENGINE_LABELS`); o
-    // estado grava o nome do motor (`ENGINES`)
-    let engine_options = state.engine_options();
-    // o perfil guarda o NOME do motor; o dropdown mostra o rotulo
-    let engine_selected = e
-        .engine
-        .as_deref()
-        .map(|e| engine_label(e).to_string())
-        .unwrap_or_else(|| engine_options[0].clone());
+    let card1 = section(
+        dark,
+        "Conexão",
+        column![
+            form_row(
+                dark,
+                "Nome",
+                field(dark, "ex.: Prefeitura de Exemplo", &e.name)
+                    .on_input(Message::EditorName)
+                    .width(Length::Fill)
+            ),
+            form_row(
+                dark,
+                "Usuário",
+                field(dark, "usuário da VPN", &e.user)
+                    .on_input(Message::EditorUser)
+                    .width(Length::Fill)
+            ),
+            form_row(
+                dark,
+                "Senha",
+                field(dark, "em branco: perguntar ao conectar", &e.pw)
+                    .secure(true)
+                    .on_input(Message::EditorPw)
+                    .width(Length::Fill)
+            ),
+        ]
+        .spacing(10),
+    );
 
-    let card1 = iced::widget::column![
-        iced::widget::row![
-            text("Nome").size(13).color(pal(dark, "muted")),
-            field(dark, "ex.: Prefeitura de Exemplo", &e.name)
-                .on_input(Message::EditorName)
-                .padding(8)
-                .width(Length::Fill)
-        ]
-        .spacing(12)
-        .align_y(Vertical::Center),
-        iced::widget::row![
-            text("Usuário").size(13).color(pal(dark, "muted")),
-            field(dark, "usuário da VPN", &e.user)
-                .on_input(Message::EditorUser)
-                .padding(8)
-                .width(Length::Fill)
-        ]
-        .spacing(12)
-        .align_y(Vertical::Center),
-        iced::widget::row![
-            text("Senha").size(13).color(pal(dark, "muted")),
-            field(dark, "em branco: perguntar ao conectar", &e.pw)
-                .secure(true)
-                .on_input(Message::EditorPw)
-                .padding(8)
-                .width(Length::Fill)
-        ]
-        .spacing(12)
-        .align_y(Vertical::Center),
-        iced::widget::row![
-            text("Motor").size(13).color(pal(dark, "muted")),
-            // 0.14: o combo_box e' stateful — as opcoes sao gravadas no
-            // `engine_box` quando o editor abre (state.rs)
-            combo_box(
-                &state.engine_box,
-                "Motor",
-                Some(&engine_selected),
-                Message::EditorEngine
-            )
-            .padding(8)
-            .width(Length::Fill)
-        ]
-        .spacing(12)
-        .align_y(Vertical::Center),
-    ]
-    .spacing(8);
-
-    // links (Python `c2`): badge Principal/Reserva, host, porta, ↑ ↓ ✕
-    let mut link_rows: Vec<Element<'a, Message>> = Vec::new();
+    // endereços: rotulo + ↑ ↓ ✕ numa linha, o campo inteiro na de baixo
+    // (assim o exemplo do campo cabe mesmo com a janela estreita)
+    let mut addr: Vec<Element<'a, Message>> = Vec::new();
     for (i, r) in e.rows.iter().enumerate() {
         let badge = if i == 0 {
             "Principal".to_string()
         } else {
             format!("Reserva {i}")
         };
-        link_rows.push(
-            iced::widget::row![
-                text(badge)
-                    .size(12)
-                    .color(pal(dark, if i == 0 { "text" } else { "muted" }))
-                    .width(Length::Fixed(68.0)),
-                field(dark, "vpn.cliente.com.br ou 203.0.113.10", &r.host)
-                    .on_input(move |t| Message::EditorRowHost(i, t))
-                    .on_submit(Message::EditorRowEnter(i))
-                    .padding(8)
-                    .width(Length::Fill),
-                text(":").size(13).color(pal(dark, "muted")),
-                field(dark, "443", &r.port)
-                    .on_input(move |t| Message::EditorRowPort(i, t))
-                    .padding([8, 6])
-                    .width(Length::Fixed(52.0)),
-                icon_button(
-                    dark,
-                    "↑",
-                    "Tentar antes",
-                    (i > 0).then(|| Message::EditorRowMove(i, -1))
-                ),
-                icon_button(
-                    dark,
-                    "↓",
-                    "Tentar depois",
-                    (i + 1 < e.rows.len()).then(|| Message::EditorRowMove(i, 1))
-                ),
-                icon_button(
-                    dark,
-                    "✕",
-                    "Remover este link",
-                    Some(Message::EditorRowRemove(i))
-                )
+        addr.push(
+            column![
+                row![
+                    text(badge)
+                        .size(12)
+                        .color(pal(dark, if i == 0 { "text" } else { "muted" })),
+                    space::horizontal(),
+                    icon_button(
+                        dark,
+                        "↑",
+                        "Tentar antes",
+                        (i > 0).then(|| Message::EditorRowMove(i, -1))
+                    ),
+                    icon_button(
+                        dark,
+                        "↓",
+                        "Tentar depois",
+                        (i + 1 < e.rows.len()).then(|| Message::EditorRowMove(i, 1))
+                    ),
+                    icon_button(
+                        dark,
+                        "✕",
+                        "Remover este endereço",
+                        Some(Message::EditorRowRemove(i))
+                    ),
+                ]
+                .spacing(2)
+                .align_y(Vertical::Center),
+                row![
+                    field(dark, "vpn.cliente.com.br", &r.host)
+                        .on_input(move |t| Message::EditorRowHost(i, t))
+                        .on_submit(Message::EditorRowEnter(i))
+                        .width(Length::Fill),
+                    text(":").size(14).color(pal(dark, "muted")),
+                    field(dark, "porta", &r.port)
+                        .on_input(move |t| Message::EditorRowPort(i, t))
+                        .width(Length::Fixed(76.0)),
+                ]
+                .spacing(6)
+                .align_y(Vertical::Center),
             ]
-            .spacing(6)
+            .spacing(4)
             .into(),
         );
     }
-    let add_btn = {
-        let (fgc, bgc) = if e.rows.len() < 10 {
-            (pal(dark, "text"), pal(dark, "hover"))
-        } else {
-            (pal(dark, "faint"), pal(dark, "card"))
-        };
-        let el = container(text("+ Adicionar link de reserva").size(13).color(fgc))
-            .padding([6, 14])
-            .style(move |_| iced::widget::container::Style {
-                background: Some(Background::Color(bgc)),
-                border: border::rounded(8).color(pal(dark, "border")),
-                ..Default::default()
-            });
-        let el = if e.rows.len() < 10 {
-            MouseArea::new(el).on_press(Message::EditorRowAdd)
-        } else {
-            MouseArea::new(el) // desativado: 10 links (Python)
-        };
-        iced::widget::row![el]
-    };
-    let card2 = iced::widget::column![
-        text("Links (servidores)").size(16),
-        text("O app tenta um link por vez, de cima para baixo, e usa o primeiro que responder. A senha só é enviada ao link que respondeu.")
-            .size(12)
-            .color(pal(dark, "muted"))
-            .width(Length::Fill),
-        column(link_rows).spacing(6),
-        add_btn,
-        checkbox(e.persist)
-            .label("Reconectar se a conexão cair (persistente)")
-            .on_toggle(Message::EditorPersist),
-    ]
-    .spacing(8);
-
-    let mut col = iced::widget::column![
-        text(title).size(18),
-        card(card1, dark),
-        card(card2, dark),
-        iced::widget::row![
-            space::horizontal(),
-            small_button(
-                "Cancelar",
-                pal(dark, "card"),
-                pal(dark, "text"),
-                pal(dark, "border"),
-                Message::EditorCancel
+    let card2 = section(
+        dark,
+        "Endereços",
+        column![
+            hint(
+                dark,
+                "Nome ou IP do FortiGate. O app tenta um endereço por vez, de \
+                 cima para baixo, e usa o primeiro que responder. A senha só é \
+                 enviada ao endereço que respondeu."
             ),
-            small_button(
-                "Salvar",
-                pal(dark, "brand"),
-                Color::WHITE,
-                pal(dark, "brand"),
-                Message::EditorSave
-            ),
+            column(addr).spacing(12),
+            row![btn(
+                dark,
+                Kind::Neutral,
+                "+ Adicionar endereço de reserva",
+                (e.rows.len() < 10).then_some(Message::EditorRowAdd)
+            )],
+            checkbox(e.persist)
+                .label("Reconectar se a conexão cair (persistente)")
+                .text_size(14)
+                .on_toggle(Message::EditorPersist),
         ]
-        .spacing(8),
-    ]
-    .spacing(12)
-    .width(Length::Fill)
-    .padding(iced::Padding {
-        top: 14.0,
-        right: 16.0,
-        bottom: 14.0,
-        left: 16.0,
-    });
+        .spacing(12),
+    );
+
+    let mut col = column![text(title).size(19), card1, card2].spacing(14);
     if let Some(err) = &e.error {
         col = col.push(
             text(err)
@@ -652,106 +838,328 @@ fn editor_view<'a>(state: &'a AppState) -> Element<'a, Message> {
                 .width(Length::Fill),
         );
     }
-    container(scrollable(col))
+    let footer = actions(vec![
+        btn(dark, Kind::Neutral, "Cancelar", Some(Message::EditorCancel)),
+        btn(dark, Kind::Primary, "Salvar", Some(Message::EditorSave)),
+    ]);
+    screen(state, col.into(), footer)
+}
+
+/// Tela "Configurações": aparência, comportamento, padrões das conexões
+/// novas, certificados e depuração. Tudo vale so' no "Salvar".
+fn settings_view<'a>(state: &'a AppState) -> Element<'a, Message> {
+    let dark = state.dark();
+    let s = state
+        .settings
+        .as_ref()
+        .expect("a view so' e montada com as configurações abertas");
+
+    // tema: tres botoes lado a lado, o escolhido na cor da marca
+    let mut themes = row![].spacing(6);
+    for (key, label) in [
+        ("system", "Sistema"),
+        ("light", "Claro"),
+        ("dark", "Escuro"),
+    ] {
+        let kind = if s.theme == key {
+            Kind::Selected
+        } else {
+            Kind::Neutral
+        };
+        themes = themes.push(
+            button(
+                container(text(label).size(13))
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([7, 10])
+            .on_press(Message::SettingsTheme(key.to_string()))
+            .style(move |_, st| button_style(dark, kind, st)),
+        );
+    }
+
+    let look = section(dark, "Aparência", themes);
+
+    let behavior = section(
+        dark,
+        "Comportamento",
+        column![
+            checkbox(s.autostart)
+                .label("Iniciar com o sistema")
+                .text_size(14)
+                .on_toggle(Message::SettingsAutostart),
+            checkbox(s.hide_on_connect)
+                .label("Esconder a janela ao conectar")
+                .text_size(14)
+                .on_toggle(Message::SettingsHideOnConnect),
+            checkbox(s.check_updates)
+                .label("Verificar atualizações automaticamente")
+                .text_size(14)
+                .on_toggle(Message::SettingsCheckUpdates),
+        ]
+        .spacing(10),
+    );
+
+    let pw_input = if state.keyring {
+        field(dark, "em branco: nenhuma", &s.pw)
+            .secure(true)
+            .on_input(Message::SettingsPw)
+            .width(Length::Fill)
+    } else {
+        field(dark, "chaveiro indisponível", "")
+            .secure(true)
+            .width(Length::Fill)
+    };
+    let defaults = section(
+        dark,
+        "Novas conexões",
+        column![
+            hint(
+                dark,
+                "Já vêm preenchidos ao criar uma conexão; dá para mudar em \
+                 cada uma."
+            ),
+            form_row(
+                dark,
+                "Usuário",
+                field(dark, "em branco: nenhum", &s.user)
+                    .on_input(Message::SettingsUser)
+                    .width(Length::Fill)
+            ),
+            form_row(dark, "Senha", pw_input),
+            form_row(
+                dark,
+                "Porta",
+                field(dark, "443", &s.port)
+                    .on_input(Message::SettingsPort)
+                    .width(Length::Fixed(96.0))
+            ),
+        ]
+        .spacing(10),
+    );
+
+    let security = section(
+        dark,
+        "Certificados",
+        column![
+            checkbox(s.cert_auto)
+                .label("Aceitar sozinho quando o certificado de um endereço mudar")
+                .text_size(14)
+                .on_toggle(Message::SettingsCertAuto),
+            hint(
+                dark,
+                "Não recomendado. O primeiro certificado de cada endereço é \
+                 guardado; se ele mudar, o app pergunta antes de conectar, \
+                 porque isso também pode ser uma interceptação. Ligado, \
+                 a troca é aceita e só fica registrada no log."
+            ),
+        ]
+        .spacing(8),
+    );
+
+    let debug = section(
+        dark,
+        "Depuração",
+        column![
+            checkbox(s.show_log)
+                .label("Mostrar logs da conexão")
+                .text_size(14)
+                .on_toggle(Message::SettingsShowLog),
+            hint(
+                dark,
+                "Para suporte: mostra “Detalhes da conexão” na tela \
+                 principal (recolhido)."
+            ),
+        ]
+        .spacing(8),
+    );
+
+    let mut col = column![
+        text("Configurações").size(19),
+        look,
+        behavior,
+        defaults,
+        security,
+        debug
+    ]
+    .spacing(14);
+    if let Some(err) = &s.error {
+        col = col.push(
+            text(err)
+                .size(13)
+                .color(pal(dark, "danger_fg"))
+                .width(Length::Fill),
+        );
+    }
+    let footer = actions(vec![
+        btn(
+            dark,
+            Kind::Neutral,
+            "Cancelar",
+            Some(Message::SettingsCancel),
+        ),
+        btn(dark, Kind::Primary, "Salvar", Some(Message::SettingsSave)),
+    ]);
+    screen(state, col.into(), footer)
+}
+
+/// Janela principal, na mesma ordem do Python (`_build_ui`):
+/// cabecalho (titulo + selo), cartao "Conexões" (busca + lista de duas
+/// linhas), cartao de acesso (usuario/senha/opcoes/botao/status) e o log
+/// (so' com a depuracao ligada). Editor e Configurações sao telas
+/// proprias; menu e dialogos ficam por cima, animados.
+fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
+    let dark = state.dark();
+    let base: Element<'a, Message> = match screen_of(state) {
+        Screen::Editor => editor_view(state),
+        Screen::Settings => settings_view(state),
+        Screen::Main => main_view(state),
+    };
+    let mut layers = vec![base];
+
+    // menu ☰ suspenso: desce do botao (e sobe ao fechar); clicar fora fecha
+    if state.anims.menu_visible(state.menu_open) {
+        if state.menu_open {
+            layers.push(
+                iced::widget::mouse_area(
+                    container(space::Space::new())
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                )
+                .on_press(Message::MenuToggled)
+                .into(),
+            );
+        }
+        let p = state.anims.menu_progress();
+        layers.push(
+            container(iced::widget::opaque(
+                container(menu_column(state))
+                    .padding(6)
+                    .width(Length::Fixed(260.0))
+                    .max_height(4.0 + p * 300.0)
+                    .clip(true)
+                    .style(move |_| iced::widget::container::Style {
+                        background: Some(Background::Color(pal(dark, "card"))),
+                        border: border::rounded(10).width(1).color(pal(dark, "border")),
+                        shadow: iced::Shadow {
+                            color: Color::from_rgba(0.0, 0.0, 0.0, 0.22 * p),
+                            offset: Vector::new(0.0, 6.0),
+                            blur_radius: 18.0,
+                        },
+                        ..Default::default()
+                    }),
+            ))
+            .width(Length::Fill)
+            .align_x(Alignment::End)
+            .padding(Padding {
+                top: 50.0,
+                right: 16.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+            .into(),
+        );
+    }
+
+    // dialogos por cima, com o fundo escurecendo e o cartao subindo
+    // (mesma prioridade do `dialog_kind`)
+    let dialog: Option<Element<'a, Message>> = if let Some(c) = &state.cert {
+        Some(cert_dialog(state, c))
+    } else if let Some(s) = &state.token {
+        Some(token_dialog(state, s))
+    } else if let Some(name) = &state.delete_confirm {
+        Some(delete_dialog(state, name))
+    } else if state.about_open {
+        Some(about_dialog(state))
+    } else {
+        state
+            .update_done
+            .as_deref()
+            .map(|v| update_done_dialog(state, v))
+    };
+    if let Some(d) = dialog {
+        let p = state.anims.dialog_progress();
+        layers.push(iced::widget::opaque(
+            container(space::Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| iced::widget::container::Style {
+                    background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.45 * p))),
+                    ..Default::default()
+                }),
+        ));
+        let lift = (1.0 - p) * 18.0;
+        let card_el = container(container(d).padding(18).max_width(400).style(move |_| {
+            iced::widget::container::Style {
+                background: Some(Background::Color(pal(dark, "card"))),
+                border: border::rounded(14).width(1).color(pal(dark, "border")),
+                shadow: iced::Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.3 * p),
+                    offset: Vector::new(0.0, 8.0),
+                    blur_radius: 28.0,
+                },
+                ..Default::default()
+            }
+        }))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(24)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center);
+        layers.push(
+            iced::widget::float(card_el)
+                .translate(move |_, _| Vector::new(0.0, lift))
+                .into(),
+        );
+    }
+    iced::widget::Stack::with_children(layers)
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
 }
 
-/// Dialogo de exclusao (Python `AlertDialog`): "Excluir a conexão “X”?"
-/// com Cancelar/Excluir, o Cancelar primeiro (padrao do Python).
-fn delete_view<'a>(state: &'a AppState, name: &'a str) -> Element<'a, Message> {
-    let dark = state.dark();
-    container(
-        iced::widget::column![
-            space::Space::new(),
-            card(
-                iced::widget::column![
-                    text(format!("Excluir a conexão “{name}”?"))
-                        .size(15)
-                        .width(Length::Fill),
-                    space::Space::new().height(10),
-                    iced::widget::row![
-                        space::horizontal(),
-                        small_button(
-                            "Cancelar",
-                            pal(dark, "hover"),
-                            pal(dark, "text"),
-                            pal(dark, "border"),
-                            Message::EditorCancel
-                        ),
-                        small_button(
-                            "Excluir",
-                            pal(dark, "danger_bg"),
-                            pal(dark, "danger_fg"),
-                            pal(dark, "danger_border"),
-                            Message::DeleteConfirmed(true)
-                        ),
-                    ]
-                    .spacing(8),
-                ]
-                .spacing(0),
-                dark,
-            ),
-            space::Space::new(),
-        ]
-        .width(Length::Fill)
-        .spacing(0),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .align_x(Alignment::Center)
-    .align_y(Alignment::Center)
-    .into()
-}
-
-/// Janela principal, na mesma ordem do Python (`_build_ui`):
-/// cabecalho (titulo + selo), dialogos (token/certificado), cartao
-/// "Conexões" (busca + lista de duas linhas), cartao de acesso
-/// (usuario/senha/opcoes/botao/status) e o log da conexao.
-/// Editor e exclusao sao modais (Python `modal=True`/`AlertDialog`):
-/// quando abertos, ocupam a janela sozinhos.
-fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
-    if state.editor.is_some() {
-        return editor_view(state);
-    }
+/// Tela principal (lista + acesso + log de depuracao).
+fn main_view<'a>(state: &'a AppState) -> Element<'a, Message> {
     let dark = state.dark();
     let busy = state.session.is_some();
     let mut items: Vec<Element<'a, Message>> = Vec::new();
 
-    // cabecalho: titulo a esquerda + ☰ + selo a direita (Python `header`)
+    // cabecalho: logo + titulo a esquerda; selo + ☰ a direita
     items.push(
-        iced::widget::row![
-            iced::widget::image(logo()).width(30).height(30),
-            text(autostart::APP_NAME).size(20),
+        row![
+            iced::widget::image(logo()).width(28).height(28),
+            text(autostart::APP_NAME).size(19),
             space::horizontal(),
             pill(state),
             icon_button(dark, "☰", "Menu", Some(Message::MenuToggled)),
         ]
-        .spacing(8)
+        .spacing(10)
         .align_y(Vertical::Center)
         .width(Length::Fill)
         .into(),
     );
 
-    // aviso de atualizacao (Python `update_bar`): logo apos o cabecalho,
-    // antes do cartao de conexoes. "Depois" so' esconde; o "Atualizar"
-    // desabilita durante o download (Python `set_sensitive(False)`)
+    // aviso de atualizacao (Python `update_bar`): logo apos o cabecalho.
+    // "Depois" so' esconde; o "Atualizar" desabilita durante o download
     if let Some(info) = state.update_info.as_ref() {
         if !state.update_bar_hidden {
             items.push(card(
-                iced::widget::row![
+                row![
                     text(format!(
                         "Nova versão {} disponível (você tem a {}).",
                         info.version,
                         verkomvpn_core::VERSION
                     ))
                     .size(13)
-                    .width(Length::Fill)
-                    .height(Length::Shrink),
-                    iced::widget::button(text("Atualizar").size(13))
-                        .on_press_maybe((!state.update_running).then_some(Message::UpdateStart)),
-                    iced::widget::button(text("Depois").size(13)).on_press(Message::UpdateLater),
+                    .width(Length::Fill),
+                    btn(
+                        dark,
+                        Kind::Primary,
+                        "Atualizar",
+                        (!state.update_running).then_some(Message::UpdateStart)
+                    ),
+                    btn(dark, Kind::Neutral, "Depois", Some(Message::UpdateLater)),
                 ]
                 .spacing(8)
                 .align_y(Vertical::Center)
@@ -763,130 +1171,135 @@ fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
 
     // cartao: conexoes (Python: busca + lista; vazio oculta ambos)
     let names = state.visible_profiles();
-    // Python: cabecalho do cartao com Nova/Editar/Excluir (desativados
-    // enquanto ha sessao ativa)
-    let mut conns = iced::widget::column![iced::widget::row![
+    let mut conns = column![row![
         text("Conexões").size(16),
         space::horizontal(),
         tiny_button(
             dark,
             "+ Nova",
-            "hover",
-            "text",
+            Kind::Neutral,
             "Nova conexão",
             (!busy).then_some(Message::EditorNew)
         ),
         tiny_button(
             dark,
             "Editar",
-            "hover",
-            "text",
+            Kind::Neutral,
             "Editar a conexão selecionada",
             (!busy).then_some(Message::EditorEdit)
         ),
         tiny_button(
             dark,
             "Excluir",
-            "hover",
-            "danger_fg",
+            Kind::Danger,
             "Excluir a conexão selecionada",
             (!busy).then_some(Message::EditorDelete)
         ),
     ]
-    .spacing(8)
-    .align_y(Vertical::Center),];
-    if names.is_empty() {
+    .spacing(6)
+    .align_y(Vertical::Center)]
+    .spacing(12);
+    if names.is_empty() && state.search.is_empty() {
         conns = conns.push(
-            container(text("Nenhuma conexão ainda.\nClique em + Nova ou importe o backup do FortiClient (menu ☰).").size(13).color(pal(dark, "muted")))
-                .width(Length::Fill)
-                .align_x(Alignment::Center)
-                .padding([16, 0]),
+            container(
+                text(
+                    "Nenhuma conexão ainda.\nClique em + Nova ou importe o \
+                     backup do FortiClient (menu ☰).",
+                )
+                .size(13)
+                .color(pal(dark, "muted"))
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .padding([18, 0]),
         );
     } else {
-        let search_on = |t: String| Message::SearchChanged(t);
-        let search = if busy { None } else { Some(search_on) };
+        let search = (!busy).then_some(Message::SearchChanged as fn(String) -> Message);
         conns = conns.push(
             field(dark, "Buscar cliente…", &state.search)
                 .on_input_maybe(search)
-                .padding(8),
+                .width(Length::Fill),
         );
         let list: Vec<Element<'a, Message>> = names
             .iter()
             .map(|n| profile_row(state, n.clone()))
             .collect();
-        conns = conns.push(scrollable(column(list).spacing(6)).height(Length::Fill));
+        let list: Element<'a, Message> = if list.is_empty() {
+            hint(dark, "Nenhuma conexão com esse nome.")
+        } else {
+            column(list).spacing(6).into()
+        };
+        // barra de rolagem fina por cima (a lista fica alinhada com a busca)
+        conns = conns.push(
+            scrollable(list)
+                .direction(iced::widget::scrollable::Direction::Vertical(
+                    iced::widget::scrollable::Scrollbar::new()
+                        .width(4)
+                        .scroller_width(4),
+                ))
+                .height(Length::Fill),
+        );
     }
-    items.push(card(conns, dark));
+    items.push(container(card(conns, dark)).height(Length::Fill).into());
 
     // cartao: acesso (Python: usuario/senha + opcoes + botao + status)
-    let user_on = |t: String| Message::UserField(t);
-    let user = if busy { None } else { Some(user_on) };
-    let pw_on = |t: String| Message::PwField(t);
-    let pw = if busy { None } else { Some(pw_on) };
-    let pw_submit = if busy {
-        None
-    } else {
-        Some(Message::ConnectClicked)
-    };
-    let remember_on = |b: bool| Message::RememberToggled(b);
-    let remember = if state.keyring && !busy {
-        Some(remember_on)
-    } else {
-        None
-    };
-    let persist_on = |b: bool| Message::PersistToggled(b);
-    let persist = if busy { None } else { Some(persist_on) };
+    let user = (!busy).then_some(Message::UserField as fn(String) -> Message);
+    let pw = (!busy).then_some(Message::PwField as fn(String) -> Message);
+    let pw_submit = (!busy).then_some(Message::ConnectClicked);
+    let remember =
+        (state.keyring && !busy).then_some(Message::RememberToggled as fn(bool) -> Message);
+    let persist = (!busy).then_some(Message::PersistToggled as fn(bool) -> Message);
     items.push(card(
-        iced::widget::column![
-            iced::widget::row![
-                text("Usuário").size(13).color(pal(dark, "muted")),
+        column![
+            form_row(
+                dark,
+                "Usuário",
                 field(dark, "usuário da VPN", &state.user_field)
                     .on_input_maybe(user)
-                    .padding(8)
                     .width(Length::Fill)
-            ]
-            .spacing(12)
-            .align_y(Vertical::Center),
-            iced::widget::row![
-                text("Senha").size(13).color(pal(dark, "muted")),
+            ),
+            form_row(
+                dark,
+                "Senha",
                 field(dark, "senha", &state.pw_field)
                     .secure(true)
                     .on_input_maybe(pw)
                     .on_submit_maybe(pw_submit)
-                    .padding(8)
                     .width(Length::Fill)
-            ]
-            .spacing(12)
-            .align_y(Vertical::Center),
-            iced::widget::row![
+            ),
+            row![
                 checkbox(state.remember)
                     .label("Salvar senha")
+                    .text_size(14)
                     .on_toggle_maybe(remember),
                 checkbox(state.persist)
                     .label("Reconectar se cair")
+                    .text_size(14)
                     .on_toggle_maybe(persist),
             ]
-            .spacing(16),
+            .spacing(18),
             main_button(state, dark),
             text(&state.status).size(13).width(Length::Fill),
         ]
-        .spacing(10),
+        .spacing(12),
         dark,
     ));
 
-    // log da conexao: so com "Mostrar logs (depuração)" ligado no menu, e
-    // mesmo assim recolhido (abre com um clique). E' ferramenta de suporte,
-    // nao do usuario final.
-    let arrow = if state.log_open { "▾" } else { "▸" };
+    // log da conexao: so com "Mostrar logs" ligado nas Configurações, e
+    // mesmo assim recolhido (abre com um clique). Ferramenta de suporte.
     if state.show_log() {
+        let arrow = if state.log_open { "▾" } else { "▸" };
         items.push(
-            MouseArea::new(
-                text(format!("{arrow}  Detalhes da conexão (log)"))
-                    .size(13)
-                    .color(pal(dark, "muted")),
-            )
-            .on_press(Message::LogToggled)
-            .into(),
+            button(text(format!("{arrow}  Detalhes da conexão (log)")).size(13))
+                .padding([4, 8])
+                .on_press(Message::LogToggled)
+                .style(move |_, st| {
+                    let mut s = button_style(dark, Kind::Ghost, st);
+                    s.text_color = pal(dark, "muted");
+                    s
+                })
+                .into(),
         );
     }
     if state.show_log() && state.log_open {
@@ -895,156 +1308,84 @@ fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
             .iter()
             .rev()
             .take(200)
-            .cloned()
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
             .map(|l| text(l).size(12).font(Font::MONOSPACE).into())
             .collect();
-        items.push(card(
-            iced::widget::column![{
-                let bgc = pal(dark, "log_bg");
-                // ancora no fim: como um terminal, mostra as ultimas linhas
-                scrollable(
-                    container(column(lines).spacing(2).padding(8))
-                        .width(Length::Fill)
-                        .style(move |_| iced::widget::container::Style {
-                            background: Some(Background::Color(bgc)),
-                            border: border::rounded(8),
-                            ..Default::default()
-                        }),
-                )
-                .height(160)
-                .direction(iced::widget::scrollable::Direction::Vertical(
-                    iced::widget::scrollable::Scrollbar::new()
-                        .anchor(iced::widget::scrollable::Anchor::End),
-                ))
-            }]
-            .spacing(6),
-            dark,
-        ));
-    }
-
-    let base: Element<'a, Message> = container(column(items).spacing(12).padding(iced::Padding {
-        top: 4.0,
-        right: 16.0,
-        bottom: 12.0,
-        left: 16.0,
-    }))
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into();
-    let mut layers = vec![base];
-
-    // menu ☰ suspenso por cima da tela (Python: `MenuButton`); clicar fora fecha
-    if state.menu_open {
-        layers.push(
-            MouseArea::new(
-                container(space::Space::new())
+        let bgc = pal(dark, "log_bg");
+        // ancora no fim: como um terminal, mostra as ultimas linhas
+        items.push(
+            scrollable(
+                container(column(lines).spacing(2).padding(10))
                     .width(Length::Fill)
-                    .height(Length::Fill),
-            )
-            .on_press(Message::MenuToggled)
-            .into(),
-        );
-        layers.push(
-            container(iced::widget::opaque(
-                container(card(menu_column(state), dark))
-                    .width(Length::Fixed(290.0))
                     .style(move |_| iced::widget::container::Style {
-                        shadow: iced::Shadow {
-                            color: Color::from_rgba(0.0, 0.0, 0.0, 0.25),
-                            offset: iced::Vector::new(0.0, 4.0),
-                            blur_radius: 16.0,
-                        },
+                        background: Some(Background::Color(bgc)),
                         border: border::rounded(10),
                         ..Default::default()
                     }),
+            )
+            .height(160)
+            .direction(iced::widget::scrollable::Direction::Vertical(
+                iced::widget::scrollable::Scrollbar::new()
+                    .anchor(iced::widget::scrollable::Anchor::End),
             ))
-            .width(Length::Fill)
-            .align_x(Alignment::End)
-            .padding(iced::Padding {
-                top: 44.0,
-                right: 16.0,
-                bottom: 0.0,
-                left: 0.0,
-            })
             .into(),
         );
     }
 
-    // dialogos por cima da tela, com o fundo escurecido (Python: dialogos
-    // modais): certificado mudou, token, excluir, sobre, atualizado
-    let dialog: Option<Element<'a, Message>> = if let Some(c) = &state.cert {
-        Some(dialog_card(cert_dialog(state, c), dark))
-    } else if let Some(s) = &state.token {
-        Some(dialog_card(token_dialog(state, s), dark))
-    } else if let Some(name) = &state.delete_confirm {
-        Some(delete_view(state, name))
-    } else if state.about_open {
-        Some(about_view(state))
-    } else {
-        state
-            .update_done
-            .as_deref()
-            .map(|v| update_done_view(state, v))
-    };
-    if let Some(d) = dialog {
-        layers.push(iced::widget::opaque(
-            container(space::Space::new())
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(|_| iced::widget::container::Style {
-                    background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.45))),
-                    ..Default::default()
-                }),
-        ));
-        layers.push(d);
-    }
-    iced::widget::Stack::with_children(layers)
-        .width(Length::Fill)
-        .height(Length::Fill)
+    let body = container(column(items).spacing(14).padding(Padding {
+        top: 10.0,
+        right: 16.0,
+        bottom: 14.0,
+        left: 16.0,
+    }))
+    .width(Length::Fill)
+    .height(Length::Fill);
+    let off = state.anims.screen_offset();
+    iced::widget::float(body)
+        .translate(move |_, _| Vector::new(off, 0.0))
         .into()
 }
 
 /// Campo do token (recebe o foco quando a caixa abre).
 pub const TOKEN_FIELD: &str = "token";
 
-/// Cartao de dialogo centralizado na janela.
-fn dialog_card<'a>(content: Element<'a, Message>, dark: bool) -> Element<'a, Message> {
-    container(container(card(content, dark)).max_width(400))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(24)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
-        .into()
-}
-
 /// Certificado mudou (regra 3) — "Cancelar" e o padrao (Python).
 fn cert_dialog<'a>(state: &'a AppState, c: &'a state::CertPrompt) -> Element<'a, Message> {
     let dark = state.dark();
-
-    iced::widget::column![
-                text(format!("O certificado de {} mudou", c.key)).size(15),
-                space::Space::new().height(6),
-                text(format!(
-                    "Isso acontece quando o certificado do FortiGate é renovado, mas também pode indicar interceptação.\n\nAnterior: {}\nAtual:     {}",
-                    c.old, c.new
-                ))
-                .size(13)
-                .color(pal(dark, "muted"))
-                .width(Length::Fill),
-                space::Space::new().height(10),
-                iced::widget::row![
-                    space::horizontal(),
-                    small_button("Cancelar", pal(dark, "hover"), pal(dark, "text"), pal(dark, "border"), Message::CertAnswer(false)),
-                    small_button("Confiar e conectar", pal(dark, "brand"), Color::WHITE, pal(dark, "brand"), Message::CertAnswer(true)),
-                ]
-                .spacing(8)
-            ]
-            .spacing(8)
-        .into()
+    column![
+        text("O certificado mudou").size(17),
+        text(c.key.clone()).size(13).color(pal(dark, "muted")),
+        hint(
+            dark,
+            "Isso acontece quando o certificado do FortiGate é renovado, mas \
+             também pode indicar interceptação. Confirme com quem administra \
+             o FortiGate antes de confiar."
+        ),
+        text(format!("Anterior: {}\nAtual:     {}", c.old, c.new))
+            .size(11)
+            .font(Font::MONOSPACE)
+            .color(pal(dark, "muted"))
+            .width(Length::Fill),
+        space::Space::new().height(2),
+        actions(vec![
+            btn(
+                dark,
+                Kind::Neutral,
+                "Cancelar",
+                Some(Message::CertAnswer(false))
+            ),
+            btn(
+                dark,
+                Kind::Primary,
+                "Confiar e conectar",
+                Some(Message::CertAnswer(true))
+            ),
+        ]),
+    ]
+    .spacing(10)
+    .into()
 }
 
 /// "Insira o token" (regra 4) — Enter envia, "Cancelar" encerra na hora.
@@ -1053,256 +1394,149 @@ fn token_dialog<'a>(
     s: &'a std::sync::Arc<verkomvpn_core::session::Session>,
 ) -> Element<'a, Message> {
     let dark = state.dark();
-
-    iced::widget::column![
+    column![
         text("Insira o token").size(17),
         text(s.name().to_string())
             .size(13)
             .color(pal(dark, "muted")),
-        space::Space::new().height(4),
+        space::Space::new().height(2),
         field(dark, "código", &state.token_field)
             .id(TOKEN_FIELD)
             .on_input(Message::TokenChanged)
-            .on_submit(Message::TokenSend)
-            .padding(8),
-        space::Space::new().height(8),
-        iced::widget::row![
-            space::horizontal(),
-            small_button(
-                "Cancelar",
-                pal(dark, "hover"),
-                pal(dark, "text"),
-                pal(dark, "border"),
-                Message::TokenCancel
-            ),
-            small_button(
-                "Enviar",
-                pal(dark, "brand"),
-                Color::WHITE,
-                pal(dark, "brand"),
-                Message::TokenSend
-            ),
-        ]
-        .spacing(8)
+            .on_submit(Message::TokenSend),
+        space::Space::new().height(4),
+        actions(vec![
+            btn(dark, Kind::Neutral, "Cancelar", Some(Message::TokenCancel)),
+            btn(dark, Kind::Primary, "Enviar", Some(Message::TokenSend)),
+        ]),
     ]
-    .spacing(8)
+    .spacing(10)
     .into()
 }
 
-/// Conteudo do menu ☰, na ordem do Python (`Gio.Menu`): secao de
-/// preferencias (tema, motor padrão, autostart, esconder, atualizações),
-/// ferramentas (diagnóstico) e "sobre". "✓" marca o item ativo.
+/// Exclusao (Python `AlertDialog`): "Excluir a conexão “X”?" — Cancelar
+/// primeiro (padrao do Python).
+fn delete_dialog<'a>(state: &'a AppState, name: &'a str) -> Element<'a, Message> {
+    let dark = state.dark();
+    column![
+        text(format!("Excluir a conexão “{name}”?"))
+            .size(17)
+            .width(Length::Fill),
+        hint(dark, "A senha guardada dela também é apagada."),
+        space::Space::new().height(4),
+        actions(vec![
+            btn(dark, Kind::Neutral, "Cancelar", Some(Message::EditorCancel)),
+            btn(
+                dark,
+                Kind::DangerSolid,
+                "Excluir",
+                Some(Message::DeleteConfirmed(true))
+            ),
+        ]),
+    ]
+    .spacing(10)
+    .into()
+}
+
+/// "Sobre" (Python `AboutDialog`): nome, versao, o que o app e' e a licenca.
+fn about_dialog<'a>(state: &'a AppState) -> Element<'a, Message> {
+    let dark = state.dark();
+    column![
+        row![
+            iced::widget::image(logo()).width(36).height(36),
+            column![
+                text(autostart::APP_NAME).size(18),
+                text(format!("Versão {}", verkomvpn_core::VERSION))
+                    .size(13)
+                    .color(pal(dark, "muted")),
+            ]
+            .spacing(2),
+        ]
+        .spacing(12)
+        .align_y(Vertical::Center),
+        text("Cliente SSL-VPN FortiGate com failover e 2FA, sobre o OpenConnect.")
+            .size(13)
+            .width(Length::Fill),
+        text("Licença Apache-2.0")
+            .size(13)
+            .color(pal(dark, "muted")),
+        space::Space::new().height(4),
+        actions(vec![btn(
+            dark,
+            Kind::Primary,
+            "Fechar",
+            Some(Message::AboutClosed)
+        )]),
+    ]
+    .spacing(10)
+    .into()
+}
+
+/// "Atualizado" (Python `_update_installed` + `AlertDialog`): "Depois"
+/// fecha; "Reiniciar agora" troca o processo (Python `os.execv`).
+fn update_done_dialog<'a>(state: &'a AppState, version: &'a str) -> Element<'a, Message> {
+    let dark = state.dark();
+    column![
+        text(format!(
+            "{} atualizado para a versão {version}",
+            autostart::APP_NAME
+        ))
+        .size(17)
+        .width(Length::Fill),
+        hint(dark, "Reinicie o app para usar a versão nova."),
+        space::Space::new().height(4),
+        actions(vec![
+            btn(
+                dark,
+                Kind::Neutral,
+                "Depois",
+                Some(Message::UpdateDoneLater)
+            ),
+            btn(
+                dark,
+                Kind::Primary,
+                "Reiniciar agora",
+                Some(Message::UpdateDoneRestart)
+            ),
+        ]),
+    ]
+    .spacing(10)
+    .into()
+}
+
+/// Menu ☰: so' acoes. As preferencias foram para "Configurações…".
 fn menu_column<'a>(state: &'a AppState) -> iced::widget::Column<'a, Message> {
     let dark = state.dark();
-    // secao 1 — preferencias (Python `prefs`). Sem submenu no iced 0.14:
-    // os itens dos submenus "Tema"/"Motor padrão" aparecem na propria
-    // lista, na ordem do Python, com ✓ no ativo
-    let mut col = iced::widget::column![menu_header(dark, "Tema")].spacing(2);
-    for (key, label) in verkomvpn_core::gateway::THEME_LABELS {
-        col = col.push(menu_row(
-            dark,
-            label,
-            state.theme_choice == crate::theme::Choice::from_config(Some(key)),
-            Message::MenuTheme(key.to_string()),
-        ));
-    }
-    col = col.push(menu_header(dark, "Motor padrão"));
-    for e in verkomvpn_core::ENGINES {
-        col = col.push(menu_row(
-            dark,
-            verkomvpn_core::engine_label(e),
-            e == state.config.default_engine(),
-            Message::MenuDefaultEngine(e.to_string()),
-        ));
-    }
-    col = col.push(menu_row(
-        dark,
-        "Iniciar com o sistema",
-        crate::autostart::enabled(),
-        Message::MenuAutostart(!crate::autostart::enabled()),
-    ));
-    col = col.push(menu_row(
-        dark,
-        "Esconder a janela ao conectar",
-        state.pref_bool("hide_on_connect"),
-        Message::MenuHideOnConnect(!state.pref_bool("hide_on_connect")),
-    ));
-    col = col.push(menu_row(
-        dark,
-        "Verificar atualizações automaticamente",
-        state.pref_bool("check_updates"),
-        Message::MenuCheckUpdates(!state.pref_bool("check_updates")),
-    ));
-    // secao 2 — ferramentas (Python `tools`)
-    col = col.push(sep(dark));
-    col = col.push(menu_row(
-        dark,
-        "Verificar atualizações agora",
-        false,
-        Message::MenuCheckUpdatesNow,
-    ));
-    col = col.push(menu_row(
-        dark,
-        "Importar backup do FortiClient…",
-        false,
-        Message::ImportBackup,
-    ));
-    col = col.push(menu_row(
-        dark,
-        "Copiar diagnóstico",
-        false,
-        Message::MenuDiagnostics,
-    ));
-    // depuracao: com isso desligado (padrao) o log nem aparece na janela
-    col = col.push(menu_row(
-        dark,
-        "Mostrar logs (depuração)",
-        state.show_log(),
-        Message::MenuShowLog(!state.show_log()),
-    ));
-    // secao 3 — sobre (Python `about_sec`)
-    col = col.push(sep(dark));
     let about = format!("Sobre o {}", autostart::APP_NAME);
-    col = col.push(menu_row(dark, &about, false, Message::MenuAbout));
-    col
+    column![
+        menu_row(dark, "Configurações…".into(), Message::MenuSettings),
+        menu_row(
+            dark,
+            "Importar backup do FortiClient…".into(),
+            Message::ImportBackup
+        ),
+        menu_row(
+            dark,
+            "Verificar atualizações agora".into(),
+            Message::MenuCheckUpdatesNow
+        ),
+        menu_row(dark, "Copiar diagnóstico".into(), Message::MenuDiagnostics),
+        container(iced::widget::rule::horizontal(1.0)).padding([4, 6]),
+        menu_row(dark, about, Message::MenuAbout),
+    ]
+    .spacing(1)
 }
 
-/// Linha clicavel do menu ☰ ("✓ " no inicio quando ativa).
-fn menu_row(dark: bool, label: &str, is_checked: bool, msg: Message) -> Element<'static, Message> {
-    let shown = if is_checked {
-        format!("✓ {label}")
-    } else {
-        label.to_string()
-    };
-    MouseArea::new(
-        container(text(shown).size(13).color(pal(dark, "text")))
-            .padding([6, 10])
-            .width(Length::Fill),
-    )
-    .on_press(msg)
-    .into()
-}
-
-/// Titulo de "submenu" do menu — no iced 0.14 e' um rotulo fixo
-/// (Python: `append_submenu` "Tema"/"Motor padrão").
-fn menu_header<'a>(dark: bool, label: &'a str) -> Element<'a, Message> {
-    container(text(label).size(12).color(pal(dark, "faint")))
-        .padding(iced::Padding {
-            top: 8.0,
-            right: 10.0,
-            bottom: 2.0,
-            left: 10.0,
+/// Item clicavel do menu ☰ (destaca ao passar o mouse).
+fn menu_row(dark: bool, label: String, msg: Message) -> Element<'static, Message> {
+    button(text(label).size(13))
+        .width(Length::Fill)
+        .padding([7, 10])
+        .on_press(msg)
+        .style(move |_, st| {
+            let mut s = button_style(dark, Kind::Ghost, st);
+            s.border = border::rounded(7);
+            s
         })
-        .width(Length::Fill)
         .into()
-}
-
-/// Separador entre as secoes do menu (Python: `append_section`).
-fn sep(_dark: bool) -> Element<'static, Message> {
-    // 0.14: o construtor e' `rule::horizontal(largura/altura em px)`
-    iced::widget::rule::horizontal(1.0).into()
-}
-
-/// Modal "Sobre" (Python `_on_about`/`AboutDialog`): nome, versao,
-/// o que o app e' e a licenca.
-fn about_view<'a>(state: &'a AppState) -> Element<'a, Message> {
-    let dark = state.dark();
-    container(
-        iced::widget::column![
-            space::Space::new(),
-            card(
-                iced::widget::column![
-                    text(autostart::APP_NAME).size(18),
-                    text(format!("Versão {}", verkomvpn_core::VERSION))
-                        .size(13)
-                        .color(pal(dark, "muted")),
-                    space::Space::new().height(6),
-                    text("Cliente SSL-VPN FortiGate com failover e 2FA.")
-                        .size(13)
-                        .width(Length::Fill),
-                    text("Licença Apache-2.0")
-                        .size(13)
-                        .color(pal(dark, "muted")),
-                    space::Space::new().height(10),
-                    iced::widget::row![
-                        space::horizontal(),
-                        small_button(
-                            "Fechar",
-                            pal(dark, "brand"),
-                            Color::WHITE,
-                            pal(dark, "brand"),
-                            Message::AboutClosed
-                        )
-                    ]
-                    .spacing(8),
-                ]
-                .spacing(0),
-                dark,
-            ),
-            space::Space::new(),
-        ]
-        .width(Length::Fill)
-        .spacing(0),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .align_x(Alignment::Center)
-    .align_y(Alignment::Center)
-    .into()
-}
-
-/// Modal "atualizado" (Python `_update_installed` + `AlertDialog`):
-/// "Depois" fecha (o `update_info` ja' saiu, a bandeja sem o item);
-/// "Reiniciar agora" troca o processo (Python `os.execv` — e o padrao
-/// do dialog, por isso fica a direita, como o "Fechar" do Sobre).
-fn update_done_view<'a>(state: &'a AppState, version: &'a str) -> Element<'a, Message> {
-    let dark = state.dark();
-    container(
-        iced::widget::column![
-            space::Space::new(),
-            card(
-                iced::widget::column![
-                    text(format!(
-                        "{} atualizado para a versão {version}",
-                        autostart::APP_NAME
-                    ))
-                    .size(18)
-                    .width(Length::Fill),
-                    text("Reinicie o app para usar a versão nova.")
-                        .size(13)
-                        .color(pal(dark, "muted"))
-                        .width(Length::Fill),
-                    space::Space::new().height(10),
-                    iced::widget::row![
-                        space::horizontal(),
-                        small_button(
-                            "Depois",
-                            pal(dark, "hover"),
-                            pal(dark, "text"),
-                            pal(dark, "border"),
-                            Message::UpdateDoneLater
-                        ),
-                        small_button(
-                            "Reiniciar agora",
-                            pal(dark, "brand"),
-                            Color::WHITE,
-                            pal(dark, "brand"),
-                            Message::UpdateDoneRestart
-                        ),
-                    ]
-                    .spacing(8),
-                ]
-                .spacing(0),
-                dark,
-            ),
-            space::Space::new(),
-        ]
-        .width(Length::Fill)
-        .spacing(0),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .align_x(Alignment::Center)
-    .align_y(Alignment::Center)
-    .into()
 }

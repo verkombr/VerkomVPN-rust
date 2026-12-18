@@ -155,7 +155,7 @@ pub fn validate_gateway_rows(rows: &[(String, u32)]) -> (Option<Vec<String>>, Op
         out.push(gw);
     }
     if out.is_empty() {
-        (None, Some("Informe pelo menos um link (servidor).".into()))
+        (None, Some("Informe pelo menos um endereço.".into()))
     } else {
         (Some(out), None)
     }

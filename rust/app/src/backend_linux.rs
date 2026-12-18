@@ -29,8 +29,6 @@ nix::ioctl_none_bad!(tiocsctty, 0x540E);
 
 /// Helper root instalado pelo .deb (permanece em Python na fase 2).
 pub const HELPER: &str = "/usr/lib/verkomvpn/verkomvpn-helper";
-/// Binario do openfortivpn (motor opcional no Linux).
-pub const OPENFORTIVPN: &str = "/usr/bin/openfortivpn";
 /// Onde o openconnect pode estar (pacotes Debian/Ubuntu e builds manuais).
 pub const OPENCONNECT_CANDIDATES: [&str; 2] = ["/usr/sbin/openconnect", "/usr/bin/openconnect"];
 
@@ -39,16 +37,12 @@ pub fn using_helper() -> bool {
     std::path::Path::new(HELPER).is_file()
 }
 
-/// O motor escolhido esta instalado?
-#[allow(dead_code)] // usado pela tela (motor padrao) na próxima etapa
+/// O OpenConnect (o unico motor) esta instalado?
 pub fn engine_installed(engine: &str) -> bool {
-    if engine == verkomvpn_core::ENGINE_OPENCONNECT {
-        OPENCONNECT_CANDIDATES
+    engine == verkomvpn_core::ENGINE_OPENCONNECT
+        && OPENCONNECT_CANDIDATES
             .iter()
             .any(|p| std::path::Path::new(p).is_file())
-    } else {
-        std::path::Path::new(OPENFORTIVPN).is_file()
-    }
 }
 
 /// Comando via helper (o certificado no formato de cada motor).
@@ -61,11 +55,9 @@ pub fn helper_argv(
     cert_pin: &str,
     helper: &str,
 ) -> Vec<String> {
-    let cert = if engine == verkomvpn_core::ENGINE_OPENCONNECT {
-        cert_pin
-    } else {
-        cert_sha256
-    };
+    // OpenConnect: o certificado vai como `pin-sha256:` (`--servercert`)
+    let _ = cert_sha256;
+    let cert = cert_pin;
     vec![
         "pkexec".to_string(),
         helper.to_string(),
@@ -86,39 +78,26 @@ pub fn dev_argv(
     cert_sha256: &str,
     cert_pin: &str,
 ) -> Vec<String> {
+    let _ = (engine, cert_sha256);
     let gw = format!("{host}:{port}");
-    if engine == verkomvpn_core::ENGINE_OPENCONNECT {
-        let exe = OPENCONNECT_CANDIDATES
-            .iter()
-            .find(|p| std::path::Path::new(p).is_file())
-            .copied()
-            .unwrap_or(OPENCONNECT_CANDIDATES[0]);
-        vec![
-            "sudo".to_string(),
-            "-n".to_string(),
-            exe.to_string(),
-            "--protocol=fortinet".to_string(),
-            gw,
-            "--user".to_string(),
-            user.to_string(),
-            "--servercert".to_string(),
-            cert_pin.to_string(),
-            "--reconnect-timeout".to_string(),
-            "30".to_string(),
-        ]
-    } else {
-        vec![
-            "sudo".to_string(),
-            "-n".to_string(),
-            OPENFORTIVPN.to_string(),
-            gw,
-            "-u".to_string(),
-            user.to_string(),
-            "--trusted-cert".to_string(),
-            cert_sha256.to_string(),
-            "--pppd-accept-remote".to_string(),
-        ]
-    }
+    let exe = OPENCONNECT_CANDIDATES
+        .iter()
+        .find(|p| std::path::Path::new(p).is_file())
+        .copied()
+        .unwrap_or(OPENCONNECT_CANDIDATES[0]);
+    vec![
+        "sudo".to_string(),
+        "-n".to_string(),
+        exe.to_string(),
+        "--protocol=fortinet".to_string(),
+        gw,
+        "--user".to_string(),
+        user.to_string(),
+        "--servercert".to_string(),
+        cert_pin.to_string(),
+        "--reconnect-timeout".to_string(),
+        "30".to_string(),
+    ]
 }
 
 /// Comando que inicia o tunel. O certificado vai no formato de cada motor.
@@ -322,7 +301,7 @@ fn spawn_reader(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use verkomvpn_core::{ENGINE_OPENCONNECT, ENGINE_OPENFORTIVPN};
+    use verkomvpn_core::ENGINE_OPENCONNECT;
 
     const SHA: &str = "2d00b989a21de1fa5bf8eff7a928656502f609220b10e00037888a15ba0a2bc7";
     const PIN: &str = "pin-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
@@ -350,16 +329,6 @@ mod tests {
                 PIN,
             ]
         );
-        let argv = helper_argv(
-            ENGINE_OPENFORTIVPN,
-            "vpn.exemplo.com",
-            4443,
-            "joao.silva",
-            SHA,
-            PIN,
-            "/usr/lib/verkomvpn/verkomvpn-helper",
-        );
-        assert_eq!(argv.last().unwrap(), SHA);
     }
 
     #[test]
@@ -388,32 +357,6 @@ mod tests {
         );
         assert!(argv[2].starts_with("/usr/"), "{}", argv[2]);
         assert_eq!(&argv[0..2], ["sudo", "-n"]);
-    }
-
-    #[test]
-    fn dev_openfortivpn_same_args_as_python() {
-        let argv = dev_argv(
-            ENGINE_OPENFORTIVPN,
-            "vpn.exemplo.com",
-            4443,
-            "joao.silva",
-            SHA,
-            PIN,
-        );
-        assert_eq!(
-            argv,
-            vec![
-                "sudo",
-                "-n",
-                OPENFORTIVPN,
-                "vpn.exemplo.com:4443",
-                "-u",
-                "joao.silva",
-                "--trusted-cert",
-                SHA,
-                "--pppd-accept-remote"
-            ]
-        );
     }
 }
 

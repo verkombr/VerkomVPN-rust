@@ -106,7 +106,7 @@ pub fn boot(dir: PathBuf) -> (AppState, Task<Message>) {
         Step::Do(Message::PwField("senha-exemplo".into())),
     ];
     for (theme, tag) in [("light", "claro"), ("dark", "escuro")] {
-        steps.push(Step::Do(Message::MenuTheme(theme.into())));
+        steps.push(Step::Do(Message::ApplyTheme(theme.into())));
         steps.push(Step::Shot(if tag == "claro" {
             "claro-1-desconectado"
         } else {
@@ -133,6 +133,20 @@ pub fn boot(dir: PathBuf) -> (AppState, Task<Message>) {
             "escuro-4-menu"
         }));
         steps.push(Step::Do(Message::MenuToggled));
+        steps.push(Step::Do(Message::MenuSettings));
+        steps.push(Step::Shot(if tag == "claro" {
+            "claro-5-configuracoes"
+        } else {
+            "escuro-5-configuracoes"
+        }));
+        steps.push(Step::Do(Message::SettingsCancel));
+        steps.push(Step::Do(Message::MenuAbout));
+        steps.push(Step::Shot(if tag == "claro" {
+            "claro-6-sobre"
+        } else {
+            "escuro-6-sobre"
+        }));
+        steps.push(Step::Do(Message::AboutClosed));
     }
     steps.push(Step::Quit);
     steps.reverse(); // pop() tira do fim

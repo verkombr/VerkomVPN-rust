@@ -14,9 +14,6 @@ use std::os::unix::fs::PermissionsExt;
 
 use serde_json::{Map, Value};
 
-use crate::DEFAULT_ENGINE;
-use crate::ENGINES;
-
 #[cfg(unix)]
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
@@ -238,22 +235,6 @@ impl Config {
         }
     }
 
-    /// Motor padrao global (so `openconnect`/`openfortivpn`).
-    pub fn default_engine(&self) -> &str {
-        match self.data.get("default_engine").and_then(Value::as_str) {
-            Some(e) if ENGINES.contains(&e) => e,
-            _ => DEFAULT_ENGINE,
-        }
-    }
-
-    /// Motor da conexao: o escolhido nela ou o padrao global.
-    pub fn engine_for<'a>(&'a self, profile: &'a Value) -> &'a str {
-        match profile.get("engine").and_then(Value::as_str) {
-            Some(e) if ENGINES.contains(&e) => e,
-            _ => self.default_engine(),
-        }
-    }
-
     pub fn profiles(&self) -> Map<String, Value> {
         self.data
             .get("profiles")
@@ -441,25 +422,6 @@ mod tests {
         let mut cfg = Config::new_with_legacy(path, vec![old]);
         cfg.load();
         assert!(cfg.profiles().contains_key("X"));
-    }
-
-    #[test]
-    fn engine_resolution() {
-        let d = tmpdir();
-        let mut cfg = Config::new_with_legacy(d.path().join("c.json"), vec![]);
-        cfg.load();
-        assert_eq!(cfg.default_engine(), "openconnect");
-        assert_eq!(cfg.engine_for(&Value::Object(Map::new())), "openconnect");
-        assert_eq!(
-            cfg.engine_for(&serde_json::json!({"engine": "openfortivpn"})),
-            "openfortivpn"
-        );
-        cfg.data["default_engine"] = Value::String("openfortivpn".into());
-        assert_eq!(cfg.engine_for(&Value::Object(Map::new())), "openfortivpn");
-        assert_eq!(
-            cfg.engine_for(&serde_json::json!({"engine": "lixo"})),
-            "openfortivpn"
-        );
     }
 
     #[test]

@@ -13,7 +13,7 @@ use verkomvpn_core::config::Config;
 use verkomvpn_core::gateway;
 use verkomvpn_core::session::{self, Session};
 use verkomvpn_core::updates as core_updates;
-use verkomvpn_core::{engine_label, PROBE_TIMEOUT};
+use verkomvpn_core::PROBE_TIMEOUT;
 
 use crate::backend;
 use crate::loop_::Loop as UiLoop;
@@ -129,8 +129,6 @@ pub enum Message {
     EditorUser(String),
     /// Editor: campo "Senha" (em branco: perguntar ao conectar).
     EditorPw(String),
-    /// Editor: dropdown "Motor" (label; "Padrão (…)" vira None).
-    EditorEngine(String),
     /// Editor: checkbox "Reconectar se a conexão cair (persistente)".
     EditorPersist(bool),
     /// Editor: campo "Servidor" do link N.
@@ -154,18 +152,35 @@ pub enum Message {
     /// Menu ☰: item do submenu "Tema" (system/light/dark).
     /// `--screenshots`: passo do roteiro ou captura pronta.
     Shots(crate::shots::Event),
-    MenuTheme(String),
-    /// Menu ☰: item do submenu "Motor padrão" (global; o proprio do
-    /// perfil continua valendo para ele).
-    MenuDefaultEngine(String),
-    /// Menu ☰: "Iniciar com o sistema" (.desktop do autostart).
-    MenuAutostart(bool),
-    /// Menu ☰: "Mostrar logs (depuração)" (`show_log`, padrao desligado).
-    MenuShowLog(bool),
-    /// Menu ☰: "Esconder a janela ao conectar" (`hide_on_connect`, padrao on).
-    MenuHideOnConnect(bool),
-    /// Menu ☰: "Verificar atualizações automaticamente" (`check_updates`, padrao on).
-    MenuCheckUpdates(bool),
+    /// Aplica e grava o tema na hora (system/light/dark; `--screenshots`).
+    ApplyTheme(String),
+    /// Menu ☰: "Configurações…" (tela propria; os campos sao rascunho ate'
+    /// "Salvar").
+    MenuSettings,
+    /// Configurações: tema (system/light/dark).
+    SettingsTheme(String),
+    /// Configurações: "Iniciar com o sistema".
+    SettingsAutostart(bool),
+    /// Configurações: "Esconder a janela ao conectar".
+    SettingsHideOnConnect(bool),
+    /// Configurações: "Verificar atualizações automaticamente".
+    SettingsCheckUpdates(bool),
+    /// Configurações: "Mostrar logs (depuração)".
+    SettingsShowLog(bool),
+    /// Configurações: aceitar sozinho quando o certificado mudar.
+    SettingsCertAuto(bool),
+    /// Configurações: usuário padrão das conexões novas.
+    SettingsUser(String),
+    /// Configurações: senha padrão das conexões novas (vai ao chaveiro).
+    SettingsPw(String),
+    /// Configurações: porta padrão dos endereços novos.
+    SettingsPort(String),
+    /// Configurações: "Salvar".
+    SettingsSave,
+    /// Configurações: "Cancelar" (descarta o rascunho).
+    SettingsCancel,
+    /// Quadro de animacao (so' chega enquanto algo anima).
+    Frame(iced::time::Instant),
     /// Menu ☰: "Copiar diagnóstico" (colagem; regra 7 — sem dados sensíveis).
     MenuDiagnostics,
     /// Menu ☰: "Sobre o VerkomVPN" (modal).
@@ -242,7 +257,6 @@ impl fmt::Debug for Message {
             Message::EditorUser(t) => f.debug_tuple("EditorUser").field(t).finish(),
             // a senha do editor e' secreta: nao entra no Debug (regra 7)
             Message::EditorPw(_) => f.write_str("EditorPw"),
-            Message::EditorEngine(e) => f.debug_tuple("EditorEngine").field(e).finish(),
             Message::EditorPersist(v) => f.debug_tuple("EditorPersist").field(v).finish(),
             Message::EditorRowHost(i, t) => {
                 f.debug_tuple("EditorRowHost").field(i).field(t).finish()
@@ -259,13 +273,26 @@ impl fmt::Debug for Message {
             Message::EditorSave => f.write_str("EditorSave"),
             Message::EditorCancel => f.write_str("EditorCancel"),
             Message::MenuToggled => f.write_str("MenuToggled"),
-            Message::MenuTheme(t) => f.debug_tuple("MenuTheme").field(t).finish(),
+            Message::ApplyTheme(t) => f.debug_tuple("ApplyTheme").field(t).finish(),
             Message::Shots(e) => f.debug_tuple("Shots").field(e).finish(),
-            Message::MenuDefaultEngine(e) => f.debug_tuple("MenuDefaultEngine").field(e).finish(),
-            Message::MenuAutostart(v) => f.debug_tuple("MenuAutostart").field(v).finish(),
-            Message::MenuHideOnConnect(v) => f.debug_tuple("MenuHideOnConnect").field(v).finish(),
-            Message::MenuShowLog(v) => f.debug_tuple("MenuShowLog").field(v).finish(),
-            Message::MenuCheckUpdates(v) => f.debug_tuple("MenuCheckUpdates").field(v).finish(),
+            Message::MenuSettings => f.write_str("MenuSettings"),
+            Message::SettingsTheme(t) => f.debug_tuple("SettingsTheme").field(t).finish(),
+            Message::SettingsAutostart(v) => f.debug_tuple("SettingsAutostart").field(v).finish(),
+            Message::SettingsHideOnConnect(v) => {
+                f.debug_tuple("SettingsHideOnConnect").field(v).finish()
+            }
+            Message::SettingsCheckUpdates(v) => {
+                f.debug_tuple("SettingsCheckUpdates").field(v).finish()
+            }
+            Message::SettingsShowLog(v) => f.debug_tuple("SettingsShowLog").field(v).finish(),
+            Message::SettingsCertAuto(v) => f.debug_tuple("SettingsCertAuto").field(v).finish(),
+            Message::SettingsUser(t) => f.debug_tuple("SettingsUser").field(t).finish(),
+            // a senha padrao e' secreta: nao entra no Debug (regra 7)
+            Message::SettingsPw(_) => f.write_str("SettingsPw"),
+            Message::SettingsPort(t) => f.debug_tuple("SettingsPort").field(t).finish(),
+            Message::SettingsSave => f.write_str("SettingsSave"),
+            Message::SettingsCancel => f.write_str("SettingsCancel"),
+            Message::Frame(_) => f.write_str("Frame"),
             Message::MenuDiagnostics => f.write_str("MenuDiagnostics"),
             Message::MenuAbout => f.write_str("MenuAbout"),
             Message::AboutClosed => f.write_str("AboutClosed"),
@@ -321,8 +348,6 @@ pub struct Editor {
     pub user: String,
     /// "em branco: perguntar ao conectar" (placeholder do Python).
     pub pw: String,
-    /// `None` = "Padrão" (item 0 do dropdown do Python).
-    pub engine: Option<String>,
     pub rows: Vec<LinkRow>,
     pub persist: bool,
     pub error: Option<String>,
@@ -336,9 +361,43 @@ impl fmt::Debug for Editor {
             .field("name", &self.name)
             .field("user", &self.user)
             .field("pw", &"…")
-            .field("engine", &self.engine)
             .field("rows", &self.rows)
             .field("persist", &self.persist)
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
+/// Chave do chaveiro da senha padrao das conexoes novas (nao pode ser
+/// nome de conexao: o editor recusa).
+pub const DEFAULT_PW_KEY: &str = "VerkomVPN (senha padrão para novas conexões)";
+
+/// Tela "Configurações": rascunho das preferencias (so' grava no "Salvar").
+#[derive(Clone)]
+pub struct Settings {
+    /// "system" | "light" | "dark".
+    pub theme: String,
+    pub autostart: bool,
+    pub hide_on_connect: bool,
+    pub check_updates: bool,
+    pub show_log: bool,
+    /// Aceitar sozinho quando o certificado de um endereço mudar.
+    pub cert_auto: bool,
+    pub user: String,
+    pub pw: String,
+    pub port: String,
+    pub error: Option<String>,
+}
+
+impl fmt::Debug for Settings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // a senha nao entra no Debug (regra 7)
+        f.debug_struct("Settings")
+            .field("theme", &self.theme)
+            .field("user", &self.user)
+            .field("pw", &"…")
+            .field("port", &self.port)
+            .field("cert_auto", &self.cert_auto)
             .field("error", &self.error)
             .finish()
     }
@@ -462,11 +521,12 @@ pub struct AppState {
     pub editor: Option<Editor>,
     /// Confirmacao de exclusao aberta: nome da conexao.
     pub delete_confirm: Option<String>,
-    /// Combo "Motor" do editor (iced 0.14 e' stateful: as opcoes ficam
-    /// no State e sao reconstruidas quando o editor abre).
-    pub engine_box: iced::widget::combo_box::State<String>,
     /// Menu ☰ do cabecalho aberto.
     pub menu_open: bool,
+    /// Tela "Configurações" aberta (rascunho).
+    pub settings: Option<Settings>,
+    /// Animacoes da janela (menu, dialogos, troca de tela).
+    pub anims: crate::anim::Anims,
     /// Modal "Sobre o VerkomVPN" aberto.
     pub about_open: bool,
     /// Texto de diagnostico aguardando a area de transferencia
@@ -539,8 +599,9 @@ impl AppState {
             keyring,
             editor: None,
             delete_confirm: None,
-            engine_box: iced::widget::combo_box::State::new(Vec::new()),
             menu_open: false,
+            settings: None,
+            anims: crate::anim::Anims::new(),
             about_open: false,
             pending_clipboard: None,
             update_info: None,
@@ -590,8 +651,9 @@ impl AppState {
             keyring: false,
             editor: None,
             delete_confirm: None,
-            engine_box: iced::widget::combo_box::State::new(Vec::new()),
             menu_open: false,
+            settings: None,
+            anims: crate::anim::Anims::new(),
             about_open: false,
             pending_clipboard: None,
             update_info: None,
@@ -625,7 +687,19 @@ impl AppState {
             }
             Message::CloseToken => self.token = None,
             Message::Notify(t, b) => self.pending_notify = Some((t, b)),
-            Message::ConfirmCert(p) => self.cert = Some(p),
+            Message::ConfirmCert(p) => {
+                if self.cert_auto() {
+                    // Configurações: "aceitar sozinho" — fica registrado no log
+                    self.log.push(format!(
+                        "O certificado de {} mudou e foi aceito automaticamente \
+                         (Configurações).",
+                        p.key
+                    ));
+                    p.respond(true);
+                } else {
+                    self.cert = Some(p);
+                }
+            }
             Message::SessionChanged(s) => {
                 // Python: conectou + bandeja disponivel + preferencia ligada
                 // => a janela vai para a bandeja (uma vez por sessao)
@@ -654,6 +728,10 @@ impl AppState {
             // `WindowEvent` e' lido no update do main (CloseRequested
             // vira set_mode Hidden); aqui so' as outras mensagens importam
             Message::WindowEvent(_, _) => {}
+            // No Wayland a janela nova informa "sem tema" (`Mode::None`) e o
+            // iced repassa isso como mudanca: ignorar, senao a janela
+            // reaberta caia no tema claro mesmo com o sistema no escuro.
+            Message::SystemTheme(iced::theme::Mode::None) => {}
             Message::SystemTheme(mode) => self.system_mode = mode,
             Message::TrayShow => self.pending_show = true,
             Message::TrayConnectLast => self.tray_connect(self.last_profile().as_deref()),
@@ -681,7 +759,6 @@ impl AppState {
             Message::EditorName(t) => self.editor_field(|e| e.name = t),
             Message::EditorUser(t) => self.editor_field(|e| e.user = t),
             Message::EditorPw(t) => self.editor_field(|e| e.pw = t),
-            Message::EditorEngine(label) => self.editor_engine(&label),
             Message::EditorPersist(v) => self.editor_field(|e| e.persist = v),
             Message::EditorRowHost(i, t) => self.editor_field(|e| {
                 if let Some(r) = e.rows.get_mut(i) {
@@ -699,29 +776,32 @@ impl AppState {
                     r.split_pasted();
                 }
             }),
-            Message::EditorRowAdd => self.editor_field(|e| {
-                if e.rows.len() < 10 {
-                    e.rows.push(LinkRow {
-                        host: String::new(),
-                        port: gateway::DEFAULT_PORT.to_string(),
-                    });
-                }
-            }),
+            Message::EditorRowAdd => {
+                let row = self.empty_row();
+                self.editor_field(|e| {
+                    if e.rows.len() < 10 {
+                        e.rows.push(row);
+                    }
+                })
+            }
             Message::EditorRowMove(i, delta) => self.editor_field(|e| {
                 let j = i as isize + delta;
                 if (0..e.rows.len() as isize).contains(&j) {
                     e.rows.swap(i, j as usize);
                 }
             }),
-            Message::EditorRowRemove(i) => self.editor_field(|e| {
-                // Python: com uma linha, o ✕ limpa em vez de remover
-                if e.rows.len() == 1 {
-                    e.rows[0].host.clear();
-                    e.rows[0].port = gateway::DEFAULT_PORT.to_string();
-                } else {
-                    e.rows.remove(i.min(e.rows.len() - 1));
-                }
-            }),
+            Message::EditorRowRemove(i) => {
+                let port = self.default_port().to_string();
+                self.editor_field(|e| {
+                    // Python: com uma linha, o ✕ limpa em vez de remover
+                    if e.rows.len() == 1 {
+                        e.rows[0].host.clear();
+                        e.rows[0].port = port;
+                    } else {
+                        e.rows.remove(i.min(e.rows.len() - 1));
+                    }
+                })
+            }
             Message::EditorSave => self.editor_save(),
             Message::EditorCancel => self.editor_cancel(),
             // O toggle cobre o ☰ e o "clique fora" (a area que envolve o
@@ -731,33 +811,22 @@ impl AppState {
             // `--screenshots`: o update do main executa (pode pedir a foto
             // da janela, o que o apply nao consegue)
             Message::Shots(e) => self.shots_queue.push(e),
-            Message::MenuTheme(v) => {
-                self.menu_open = false;
-                self.menu_theme(&v);
-            }
-            Message::MenuDefaultEngine(v) => {
-                self.menu_open = false;
-                self.menu_default_engine(&v);
-            }
-            Message::MenuAutostart(v) => {
-                self.menu_open = false;
-                self.menu_autostart(v);
-            }
-            Message::MenuHideOnConnect(v) => {
-                self.menu_open = false;
-                self.set_pref("hide_on_connect", v);
-            }
-            Message::MenuShowLog(v) => {
-                self.menu_open = false;
-                self.set_pref("show_log", v);
-                if !v {
-                    self.log_open = false;
-                }
-            }
-            Message::MenuCheckUpdates(v) => {
-                self.menu_open = false;
-                self.set_pref("check_updates", v);
-            }
+            Message::ApplyTheme(v) => self.menu_theme(&v),
+            Message::MenuSettings => self.settings_open(),
+            Message::SettingsTheme(v) => self.settings_field(|s| s.theme = v),
+            Message::SettingsAutostart(v) => self.settings_field(|s| s.autostart = v),
+            Message::SettingsHideOnConnect(v) => self.settings_field(|s| s.hide_on_connect = v),
+            Message::SettingsCheckUpdates(v) => self.settings_field(|s| s.check_updates = v),
+            Message::SettingsShowLog(v) => self.settings_field(|s| s.show_log = v),
+            Message::SettingsCertAuto(v) => self.settings_field(|s| s.cert_auto = v),
+            Message::SettingsUser(t) => self.settings_field(|s| s.user = t),
+            Message::SettingsPw(t) => self.settings_field(|s| s.pw = t),
+            Message::SettingsPort(t) => self.settings_field(|s| {
+                s.port = t.chars().filter(|c| c.is_ascii_digit()).take(5).collect();
+            }),
+            Message::SettingsSave => self.settings_save(),
+            Message::SettingsCancel => self.settings = None,
+            Message::Frame(now) => self.anims.now = now,
             Message::MenuDiagnostics => {
                 self.menu_open = false;
                 self.pending_clipboard = Some(self.diagnostics_text());
@@ -828,12 +897,127 @@ impl AppState {
             .unwrap_or(true)
     }
 
-    /// Grava um bool de preferencia (Python `_on_bool_pref`: grava e salva).
-    fn set_pref(&mut self, key: &str, value: bool) {
-        if let Some(o) = self.config.data.as_object_mut() {
-            o.insert(key.to_string(), Value::Bool(value));
+    /// Aceitar sozinho certificado alterado? (desligado se nunca foi ligado)
+    pub fn cert_auto(&self) -> bool {
+        self.config
+            .data
+            .get("cert_auto_accept")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// Usuário padrão das conexões novas ("" = nenhum).
+    pub fn default_user(&self) -> String {
+        self.config
+            .data
+            .get("default_user")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    }
+
+    /// Porta padrão dos endereços novos (443 se ausente ou invalida).
+    pub fn default_port(&self) -> u32 {
+        self.config
+            .data
+            .get("default_port")
+            .and_then(Value::as_u64)
+            .filter(|p| (1..=65535).contains(p))
+            .map_or(gateway::DEFAULT_PORT, |p| p as u32)
+    }
+
+    /// Senha padrão das conexões novas (do chaveiro; "" sem chaveiro).
+    fn default_pw(&self) -> String {
+        if self.keyring {
+            self.pwds.get(DEFAULT_PW_KEY, "").unwrap_or_default()
+        } else {
+            String::new()
         }
-        let _ = self.config.save(); // Python: sem tratamento de erro
+    }
+
+    /// Linha de endereço vazia com a porta padrão.
+    fn empty_row(&self) -> LinkRow {
+        LinkRow {
+            host: String::new(),
+            port: self.default_port().to_string(),
+        }
+    }
+
+    /// Menu ☰ "Configurações…": abre o rascunho com o que esta' valendo.
+    fn settings_open(&mut self) {
+        self.menu_open = false;
+        if self.editor.is_some() {
+            return;
+        }
+        self.settings = Some(Settings {
+            theme: self.theme_choice.as_str().to_string(),
+            autostart: crate::autostart::enabled(),
+            hide_on_connect: self.pref_bool("hide_on_connect"),
+            check_updates: self.pref_bool("check_updates"),
+            show_log: self.show_log(),
+            cert_auto: self.cert_auto(),
+            user: self.default_user(),
+            pw: self.default_pw(),
+            port: self.default_port().to_string(),
+            error: None,
+        });
+    }
+
+    fn settings_field(&mut self, f: impl FnOnce(&mut Settings)) {
+        if let Some(s) = self.settings.as_mut() {
+            f(s);
+        }
+    }
+
+    /// "Salvar" das Configurações: valida usuário/porta e grava tudo junto.
+    fn settings_save(&mut self) {
+        let Some(mut s) = self.settings.take() else {
+            return;
+        };
+        let user = s.user.trim().to_string();
+        if !user.is_empty() && !gateway::user_re().is_match(&user) {
+            s.error = Some("Usuário padrão inválido.".into());
+            self.settings = Some(s);
+            return;
+        }
+        let port: u32 = match s.port.trim() {
+            "" => gateway::DEFAULT_PORT,
+            p => match p.parse() {
+                Ok(n) if (1..=65535).contains(&n) => n,
+                _ => {
+                    s.error = Some("Porta padrão inválida (use de 1 a 65535).".into());
+                    self.settings = Some(s);
+                    return;
+                }
+            },
+        };
+        if s.autostart != crate::autostart::enabled() {
+            self.menu_autostart(s.autostart);
+        }
+        if !s.show_log {
+            self.log_open = false;
+        }
+        if let Some(o) = self.config.data.as_object_mut() {
+            o.insert("hide_on_connect".into(), Value::Bool(s.hide_on_connect));
+            o.insert("check_updates".into(), Value::Bool(s.check_updates));
+            o.insert("show_log".into(), Value::Bool(s.show_log));
+            o.insert("cert_auto_accept".into(), Value::Bool(s.cert_auto));
+            if user.is_empty() {
+                o.remove("default_user");
+            } else {
+                o.insert("default_user".into(), Value::String(user));
+            }
+            o.insert("default_port".into(), Value::from(port));
+        }
+        // o tema grava a config (junto com o resto acima)
+        self.menu_theme(&s.theme);
+        if self.keyring && s.pw != self.default_pw() {
+            // em branco apaga a guardada
+            self.pwds.set(DEFAULT_PW_KEY, &s.pw);
+        }
+        if !self.status.starts_with("Não foi possível") {
+            self.status = "Configurações salvas.".into();
+        }
     }
 
     /// "Tema" (Python `_on_theme`): grava e aplica na hora.
@@ -843,24 +1027,6 @@ impl AppState {
             o.insert("theme".to_string(), Value::String(value.to_string()));
         }
         let _ = self.config.save();
-    }
-
-    /// "Motor padrão" (Python `_on_default_engine`).
-    fn menu_default_engine(&mut self, engine: &str) {
-        if !verkomvpn_core::ENGINES.contains(&engine) {
-            return;
-        }
-        if let Some(o) = self.config.data.as_object_mut() {
-            o.insert(
-                "default_engine".to_string(),
-                Value::String(engine.to_string()),
-            );
-        }
-        let _ = self.config.save();
-        self.status = format!(
-            "Motor padrão: {}. Conexões com motor próprio não mudam.",
-            engine_label(engine)
-        );
     }
 
     /// "Iniciar com o sistema" (Python `_on_autostart`).
@@ -874,10 +1040,7 @@ impl AppState {
     /// redacao ficam no core (regra 7 — nada de enderecos/usuario/senha).
     fn diagnostics_text(&self) -> String {
         let mut settings = Map::new();
-        settings.insert(
-            "Motor padrão".into(),
-            Value::String(engine_label(self.config.default_engine()).into()),
-        );
+        settings.insert("Motor".into(), Value::String("OpenConnect".into()));
         settings.insert(
             "Bandeja disponível".into(),
             Value::Bool(self.tray.is_some()),
@@ -952,16 +1115,12 @@ impl AppState {
             .get("gateways")
             .and_then(|v| v.as_array())
             .map_or(0, Vec::len);
-        let mut tags = vec![format!("{n} link{}", if n == 1 { "" } else { "s" })];
+        let mut tags = vec![format!("{n} endereço{}", if n == 1 { "" } else { "s" })];
         if p.get("persistent")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
         {
             tags.push("persistente".into());
-        }
-        let engine = p.get("engine").and_then(|v| v.as_str()).unwrap_or("");
-        if verkomvpn_core::ENGINES.contains(&engine) && engine != self.config.default_engine() {
-            tags.push(engine_label(engine).to_string());
         }
         if self.last_profile().as_deref() == Some(name) {
             tags.push("última usada".into());
@@ -988,7 +1147,7 @@ impl AppState {
             .get("gateways")
             .and_then(|v| v.as_array())
             .map_or(0, Vec::len);
-        self.status = format!("{name}: {n} link{}", if n > 1 { "s" } else { "" });
+        self.status = format!("{name}: {n} endereço{}", if n > 1 { "s" } else { "" });
     }
 
     /// Botão "Conectar/Desconectar" (Python `_on_connect_clicked`): com
@@ -1044,12 +1203,10 @@ impl AppState {
         if !gateway::user_re().is_match(user) {
             return Err("Usuário inválido.".into());
         }
-        let engine = self.config.engine_for(&profile).to_string();
+        // o unico motor e' o OpenConnect (`engine` de configs antigas: ignorado)
+        let engine = verkomvpn_core::ENGINE_OPENCONNECT.to_string();
         if !(self.engine_available)(&engine) {
-            let msg = format!(
-                "{label} não está instalado: sudo apt install {engine}",
-                label = engine_label(&engine)
-            );
+            let msg = "OpenConnect não está instalado: sudo apt install openconnect".to_string();
             self.status = msg.clone();
             self.log.push(msg.clone());
             return Err(msg);
@@ -1156,42 +1313,21 @@ impl AppState {
 
     // ------------------------------------------------------- editor ------
 
-    /// "＋ Nova" (Python `_edit_profile(None)`): uma linha vazia, porta 443.
-    /// Opcoes do dropdown "Motor" (Python: `ENGINE_LABELS` + padrao):
-    /// "Padrão (…)", OpenConnect, openfortivpn.
-    pub fn engine_options(&self) -> Vec<String> {
-        vec![
-            format!("Padrão ({})", engine_label(self.config.default_engine())),
-            engine_label(verkomvpn_core::ENGINE_OPENCONNECT).to_string(),
-            engine_label(verkomvpn_core::ENGINE_OPENFORTIVPN).to_string(),
-        ]
-    }
-
-    /// Reconstrói o estado do combo quando o editor abre (as opcoes
-    /// dependem do "Motor padrão" da config).
-    fn rebuild_engine_box(&mut self) {
-        self.engine_box = iced::widget::combo_box::State::new(self.engine_options());
-    }
-
     pub fn editor_new(&mut self) {
         // Python: os botoes ficam insensiveis com sessao ativa
         if self.editor.is_some() || self.session.is_some() {
             return;
         }
+        // conexao nova ja' vem com os padroes das Configurações
         self.editor = Some(Editor {
             existing: None,
             name: String::new(),
-            user: String::new(),
-            pw: String::new(),
-            engine: None,
-            rows: vec![LinkRow {
-                host: String::new(),
-                port: gateway::DEFAULT_PORT.to_string(),
-            }],
+            user: self.default_user(),
+            pw: self.default_pw(),
+            rows: vec![self.empty_row()],
             persist: false,
             error: None,
         });
-        self.rebuild_engine_box();
     }
 
     /// "Editar" (Python `_edit_selected`): pede selecao quando nao ha.
@@ -1219,11 +1355,6 @@ impl AppState {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let engine = p
-            .get("engine")
-            .and_then(|v| v.as_str())
-            .filter(|e| verkomvpn_core::ENGINES.contains(e))
-            .map(str::to_string);
         let gws: Vec<String> =
             p.get("gateways")
                 .and_then(|v| v.as_array())
@@ -1241,10 +1372,7 @@ impl AppState {
             })
             .collect::<Vec<_>>();
         if rows.is_empty() {
-            rows.push(LinkRow {
-                host: String::new(),
-                port: gateway::DEFAULT_PORT.to_string(),
-            });
+            rows.push(self.empty_row());
         }
         self.editor = Some(Editor {
             existing: Some(name.to_string()),
@@ -1252,7 +1380,6 @@ impl AppState {
             user: user.clone(),
             // senha guardada (Python: `pwds.get(name, user)`)
             pw: self.pwds.get(name, &user).unwrap_or_default(),
-            engine,
             rows,
             persist: p
                 .get("persistent")
@@ -1260,7 +1387,6 @@ impl AppState {
                 .unwrap_or(false),
             error: None,
         });
-        self.rebuild_engine_box();
     }
 
     /// "Excluir" (Python `_delete_selected`): abre a confirmacao.
@@ -1307,21 +1433,6 @@ impl AppState {
         }
     }
 
-    /// Dropdown "Motor": "Padrão (…)" = None; o resto, se for motor valido.
-    /// O dropdown mostra os ROTULOS (Python: `ENGINE_LABELS`); o valor
-    /// gravado e o nome do motor (`ENGINES`).
-    fn editor_engine(&mut self, label: &str) {
-        let engine = if label.starts_with("Padrão (") && label.ends_with(')') {
-            None
-        } else {
-            verkomvpn_core::ENGINES
-                .iter()
-                .find(|eng| verkomvpn_core::engine_label(eng) == label)
-                .map(|eng| eng.to_string())
-        };
-        self.editor_field(|e| e.engine = engine);
-    }
-
     /// "Cancelar" (Python `cancel.connect`): fecha sem salvar.
     pub fn editor_cancel(&mut self) {
         self.editor = None;
@@ -1349,6 +1460,10 @@ impl AppState {
             self.editor_error(e, "Informe o nome.");
             return;
         }
+        if new_name == DEFAULT_PW_KEY {
+            self.editor_error(e, "Esse nome é reservado. Escolha outro.");
+            return;
+        }
         let old = e.existing.as_deref();
         if old != Some(new_name.as_str()) && self.config.profiles().contains_key(&new_name) {
             self.editor_error(e, "Já existe uma conexão com esse nome.");
@@ -1366,13 +1481,18 @@ impl AppState {
             .map(|r| {
                 (
                     r.host.clone(),
-                    r.port.trim().parse().unwrap_or(gateway::DEFAULT_PORT),
+                    r.port.trim().parse().unwrap_or(self.default_port()),
                 )
             })
             .collect();
         let (gws, error) = gateway::validate_gateway_rows(&parsed);
         let Some(gws) = gws else {
-            self.editor_error(e, error.as_deref().unwrap_or("informe ao menos um link."));
+            self.editor_error(
+                e,
+                error
+                    .as_deref()
+                    .unwrap_or("Informe pelo menos um endereço."),
+            );
             return;
         };
         if !user.is_empty() && !gateway::user_re().is_match(&user) {
@@ -1391,16 +1511,11 @@ impl AppState {
                 }
             }
         }
-        let mut p = serde_json::json!({
+        let p = serde_json::json!({
             "gateways": gws,
             "user": user,
             "persistent": e.persist,
         });
-        if let Some(en) = &e.engine {
-            p.as_object_mut()
-                .unwrap()
-                .insert("engine".into(), serde_json::json!(en));
-        }
         self.config.profiles_mut().insert(new_name.clone(), p);
         let _ = self.config.save(); // Python: `config.save()` sem tratamento
         self.editor = None;
@@ -1792,7 +1907,7 @@ mod tests {
         }
         assert!(st.session.is_none(), "sessao deveria terminar");
         assert!(
-            st.status.contains("Nenhum link online"),
+            st.status.contains("Nenhum endereço online"),
             "status: {:#?}",
             st.status
         );
@@ -1904,6 +2019,12 @@ mod tests {
         assert_eq!(st.window, Some(id));
         st.apply(Message::SystemTheme(iced::theme::Mode::Dark));
         assert!(st.dark());
+        // janela reaberta no Wayland: "sem tema" nao derruba o escuro
+        st.apply(Message::SystemTheme(iced::theme::Mode::None));
+        assert!(st.dark());
+        st.apply(Message::SystemTheme(iced::theme::Mode::Light));
+        assert!(!st.dark());
+        st.apply(Message::SystemTheme(iced::theme::Mode::Dark));
         // opcao fixa vence o modo do sistema
         st.theme_choice = crate::theme::Choice::Light;
         assert!(!st.dark());
@@ -1912,25 +2033,19 @@ mod tests {
         assert!(st.pending_show);
     }
 
-    /// So' no Linux: no Windows o OpenConnect vai junto com o app e o
-    /// openfortivpn nao existe (`backend::engine_installed`).
+    /// So' no Linux: sem o OpenConnect instalado, "Conectar" avisa e nao
+    /// abre sessao (no Windows ele vai junto com o app).
     #[cfg(not(windows))]
     #[test]
     fn engine_gate_uses_real_check_when_not_overridden() {
         let tmp = tempfile::tempdir().unwrap();
         let mut st = state_in(tmp.path());
-        // no ambiente de teste nenhum dos dois motores esta em /usr/
-        let missing = if backend::engine_installed(ENGINE_OPENCONNECT) {
-            verkomvpn_core::ENGINE_OPENFORTIVPN
-        } else {
-            ENGINE_OPENCONNECT
-        };
-        if !backend::engine_installed(missing) {
+        if !backend::engine_installed(ENGINE_OPENCONNECT) {
             st.engine_available = backend::engine_installed;
             let err = st
                 .connect("Cliente Exemplo", "joao.silva", "segredo", false, false)
                 .unwrap_err();
-            assert!(err.contains("não está instalado"));
+            assert!(err.contains("OpenConnect não está instalado"));
             assert!(st.session.is_none());
         }
     }
@@ -2016,11 +2131,11 @@ mod tests {
         let st = AppState::with_config(config_many(tmp.path()));
         assert_eq!(
             st.profile_tags("alfa"),
-            "1 link · persistente · última usada"
+            "1 endereço · persistente · última usada"
         );
         // motor diferente do padrao (openconnect) entra no meio, como no Python
-        assert_eq!(st.profile_tags("Beta"), "1 link · openfortivpn");
-        assert_eq!(st.profile_tags("Zeta"), "1 link");
+        assert_eq!(st.profile_tags("Beta"), "1 endereço");
+        assert_eq!(st.profile_tags("Zeta"), "1 endereço");
     }
 
     #[test]
@@ -2032,11 +2147,11 @@ mod tests {
         assert_eq!(st.user_field, "b2");
         assert_eq!(st.pw_field, ""); // chaveiro desativado no teste
         assert!(!st.persist);
-        assert_eq!(st.status, "Beta: 1 link");
+        assert_eq!(st.status, "Beta: 1 endereço");
         st.apply(Message::ProfileSelected("alfa".into()));
         assert_eq!(st.selected.as_deref(), Some("alfa"));
         assert!(st.persist);
-        assert_eq!(st.status, "alfa: 1 link");
+        assert_eq!(st.status, "alfa: 1 endereço");
         // desconhecido: a selecao cai
         st.apply(Message::ProfileSelected("Outro".into()));
         assert!(st.selected.is_none());
@@ -2199,24 +2314,21 @@ mod tests {
         assert_eq!(gws[0].as_str().unwrap(), "vpn.exemplo.com:443");
     }
 
-    /// "Salvar" guarda o motor escolhido (Python: `profiles[..]["engine"]`).
+    /// Motor de config antiga (openfortivpn) e' ignorado: "Salvar" grava
+    /// o perfil sem o campo `engine` (so' existe o OpenConnect).
     #[test]
-    fn editor_save_stores_the_engine() {
+    fn editor_save_drops_old_engine_field() {
         let tmp = tempfile::tempdir().unwrap();
         let mut st = state_in(tmp.path());
-        editor_open_new(&mut st);
-        st.apply(Message::EditorName("Com Motor".into()));
-        st.apply(Message::EditorRowHost(0, "vpn.exemplo.com".into()));
-        st.apply(Message::EditorEngine(
-            verkomvpn_core::ENGINE_OPENFORTIVPN.into(),
-        ));
-        st.apply(Message::EditorSave);
-        let profiles = st.config.profiles();
-        let p = profiles.get("Com Motor").unwrap();
-        assert_eq!(
-            p.get("engine").and_then(|v| v.as_str()),
-            Some(verkomvpn_core::ENGINE_OPENFORTIVPN)
+        st.config.profiles_mut().insert(
+            "Antiga".into(),
+            json!({"gateways": ["vpn.exemplo.com:443"], "user": "", "engine": "openfortivpn"}),
         );
+        st.apply(Message::ProfileSelected("Antiga".into()));
+        st.apply(Message::EditorEdit);
+        st.apply(Message::EditorSave);
+        let p = st.config.profiles()["Antiga"].clone();
+        assert!(p.get("engine").is_none(), "{p}");
     }
 
     /// "Salvar" sem nome falha e o editor continua aberto (Python `err`).
@@ -2413,29 +2525,6 @@ mod tests {
         assert!(!st.config.profiles().contains_key("Nao Salvo"));
     }
 
-    /// Dropdown "Motor": "Padrão (…)" volta a None; motor valido, Some.
-    #[test]
-    fn editor_engine_maps_labels_to_engines() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut st = state_in(tmp.path());
-        editor_open_new(&mut st);
-        st.apply(Message::EditorEngine(
-            verkomvpn_core::ENGINE_OPENFORTIVPN.into(),
-        ));
-        assert_eq!(
-            st.editor.as_ref().unwrap().engine.as_deref(),
-            Some(verkomvpn_core::ENGINE_OPENFORTIVPN)
-        );
-        st.apply(Message::EditorEngine("Padrão (OpenConnect)".into()));
-        assert!(st.editor.as_ref().unwrap().engine.is_none());
-        // o rotulo "OpenConnect" grava o nome do motor
-        st.apply(Message::EditorEngine("OpenConnect".into()));
-        assert_eq!(
-            st.editor.as_ref().unwrap().engine.as_deref(),
-            Some(verkomvpn_core::ENGINE_OPENCONNECT)
-        );
-    }
-
     /// "Excluir" pede confirmacao; "Cancelar" nao apaga (Python).
     #[test]
     fn delete_confirmation_cancels_safely() {
@@ -2476,32 +2565,44 @@ mod tests {
 
     // --------------------------------------------------------- menu ☰ ---
 
-    /// "Tema" grava na config, aplica na hora e fecha o menu
-    /// (Python `_on_theme`).
-    /// O log e' de depuracao: desligado por padrao, ligado pelo menu (e
-    /// gravado), e desligar tambem fecha o log aberto.
+    /// O log e' de depuracao: desligado por padrao; ligar nas
+    /// Configurações grava, e desligar tambem fecha o log aberto.
     #[test]
     fn show_log_is_off_by_default_and_persists() {
         let tmp = tempfile::tempdir().unwrap();
         let mut st = state_in(tmp.path());
         assert!(!st.show_log());
-        st.apply(Message::MenuShowLog(true));
+        st.apply(Message::MenuSettings);
+        st.apply(Message::SettingsShowLog(true));
+        // rascunho: so' vale depois do "Salvar"
+        assert!(!st.show_log());
+        st.apply(Message::SettingsSave);
+        assert!(st.settings.is_none());
         assert!(st.show_log());
         assert_eq!(st.config.data["show_log"], json!(true));
         st.apply(Message::LogToggled);
         assert!(st.log_open);
-        st.apply(Message::MenuShowLog(false));
+        st.apply(Message::MenuSettings);
+        st.apply(Message::SettingsShowLog(false));
+        st.apply(Message::SettingsSave);
         assert!(!st.show_log() && !st.log_open);
     }
 
     #[test]
-    fn menu_theme_persists_and_applies() {
+    fn settings_theme_persists_and_applies_on_save() {
         let tmp = tempfile::tempdir().unwrap();
         let mut st = state_in(tmp.path());
         st.apply(Message::MenuToggled);
         assert!(st.menu_open);
-        st.apply(Message::MenuTheme("dark".into()));
-        assert!(!st.menu_open);
+        st.apply(Message::MenuSettings);
+        assert!(!st.menu_open && st.settings.is_some());
+        st.apply(Message::SettingsTheme("dark".into()));
+        st.apply(Message::SettingsCancel);
+        assert_eq!(st.theme_choice, crate::theme::Choice::System);
+        st.apply(Message::MenuSettings);
+        assert_eq!(st.settings.as_ref().unwrap().theme, "system");
+        st.apply(Message::SettingsTheme("dark".into()));
+        st.apply(Message::SettingsSave);
         assert_eq!(st.theme_choice, crate::theme::Choice::Dark);
         assert_eq!(st.config.data["theme"], json!("dark"));
         // a gravacao chegou no arquivo 0600
@@ -2509,43 +2610,121 @@ mod tests {
         assert!(cfg.contains("\"theme\": \"dark\""));
     }
 
-    /// "Motor padrão" valida, grava e avisa no status
-    /// (Python `_on_default_engine`); motor inexistente e ignorado.
-    #[test]
-    fn menu_default_engine_persists_and_sets_status() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut st = state_in(tmp.path());
-        st.apply(Message::MenuDefaultEngine("nada".into()));
-        assert!(st.config.data.get("default_engine").is_none());
-        st.apply(Message::MenuDefaultEngine(
-            verkomvpn_core::ENGINE_OPENFORTIVPN.into(),
-        ));
-        assert_eq!(
-            st.config.data["default_engine"],
-            json!(verkomvpn_core::ENGINE_OPENFORTIVPN)
-        );
-        assert_eq!(
-            st.status,
-            "Motor padrão: openfortivpn. Conexões com motor próprio não mudam."
-        );
-    }
-
     /// "Esconder a janela ao conectar"/"Verificar atualizações
-    /// automaticamente": default ON (Python `cfg.get(key, True)`), toggle
-    /// grava (Python `_on_bool_pref`).
+    /// automaticamente": default ON (Python `cfg.get(key, True)`); o
+    /// "Salvar" das Configurações grava.
     #[test]
     fn bool_prefs_default_true_and_persist() {
         let tmp = tempfile::tempdir().unwrap();
         let mut st = state_in(tmp.path());
         assert!(st.pref_bool("hide_on_connect"));
         assert!(st.pref_bool("check_updates"));
-        st.apply(Message::MenuHideOnConnect(false));
-        st.apply(Message::MenuCheckUpdates(false));
+        st.apply(Message::MenuSettings);
+        let s = st.settings.as_ref().unwrap();
+        assert!(s.hide_on_connect && s.check_updates && !s.cert_auto);
+        st.apply(Message::SettingsHideOnConnect(false));
+        st.apply(Message::SettingsCheckUpdates(false));
+        st.apply(Message::SettingsSave);
         assert_eq!(st.config.data["hide_on_connect"], json!(false));
         assert_eq!(st.config.data["check_updates"], json!(false));
         assert!(!st.pref_bool("hide_on_connect"));
         assert!(!st.pref_bool("check_updates"));
-        assert!(!st.menu_open);
+        assert_eq!(st.status, "Configurações salvas.");
+    }
+
+    /// Usuário e porta padrão: validados no "Salvar" e usados pela
+    /// conexão nova (e pelos endereços de reserva novos).
+    #[test]
+    fn defaults_fill_new_connections() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        st.apply(Message::MenuSettings);
+        st.apply(Message::SettingsPort("70000".into()));
+        st.apply(Message::SettingsSave);
+        // porta invalida: a tela continua aberta com o erro
+        let s = st.settings.as_ref().unwrap();
+        assert!(s.error.as_deref().unwrap().contains("Porta padrão"));
+        st.apply(Message::SettingsUser("nome com espaco".into()));
+        st.apply(Message::SettingsPort("10443".into()));
+        st.apply(Message::SettingsSave);
+        assert!(st.settings.as_ref().unwrap().error.as_deref() == Some("Usuário padrão inválido."));
+        st.apply(Message::SettingsUser("maria.souza".into()));
+        // so' digitos entram no campo da porta
+        st.apply(Message::SettingsPort("10a443".into()));
+        assert_eq!(st.settings.as_ref().unwrap().port, "10443");
+        st.apply(Message::SettingsSave);
+        assert!(st.settings.is_none());
+        assert_eq!(st.default_port(), 10443);
+        assert_eq!(st.default_user(), "maria.souza");
+
+        st.apply(Message::EditorNew);
+        let e = st.editor.as_ref().unwrap();
+        assert_eq!(e.user, "maria.souza");
+        assert_eq!(e.rows[0].port, "10443");
+        st.apply(Message::EditorRowAdd);
+        assert_eq!(st.editor.as_ref().unwrap().rows[1].port, "10443");
+        // porta apagada no editor = a padrao
+        st.apply(Message::EditorName("Nova".into()));
+        st.apply(Message::EditorRowHost(0, "vpn.exemplo.com".into()));
+        st.apply(Message::EditorRowPort(0, String::new()));
+        st.apply(Message::EditorRowRemove(1));
+        st.apply(Message::EditorSave);
+        assert!(st.editor.is_none(), "{:?}", st.editor);
+        assert_eq!(
+            st.config.profiles()["Nova"]["gateways"],
+            json!(["vpn.exemplo.com:10443"])
+        );
+        assert_eq!(st.config.profiles()["Nova"]["user"], json!("maria.souza"));
+    }
+
+    /// O nome da senha padrao no chaveiro nao pode virar conexao.
+    #[test]
+    fn reserved_name_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        st.apply(Message::EditorNew);
+        st.apply(Message::EditorName(DEFAULT_PW_KEY.into()));
+        st.apply(Message::EditorRowHost(0, "vpn.exemplo.com".into()));
+        st.apply(Message::EditorSave);
+        assert!(st
+            .editor
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("reservado"));
+    }
+
+    /// Certificado mudou: por padrao pergunta; com "aceitar sozinho"
+    /// ligado nas Configurações, responde sim e registra no log.
+    #[test]
+    fn changed_cert_asks_unless_auto_accept_is_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        let prompt = |tx: std::sync::mpsc::Sender<bool>| CertPrompt {
+            key: "vpn.exemplo.com:443".into(),
+            old: "a".into(),
+            new: "b".into(),
+            answer: Arc::new(Mutex::new(Some(Box::new(move |a| {
+                tx.send(a).unwrap();
+            }) as CertAnswer))),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        st.apply(Message::ConfirmCert(prompt(tx)));
+        assert!(st.cert.is_some());
+        assert!(rx.try_recv().is_err());
+        st.apply(Message::CertAnswer(false));
+        assert_eq!(rx.try_recv(), Ok(false));
+
+        st.apply(Message::MenuSettings);
+        st.apply(Message::SettingsCertAuto(true));
+        st.apply(Message::SettingsSave);
+        let (tx, rx) = std::sync::mpsc::channel();
+        st.apply(Message::ConfirmCert(prompt(tx)));
+        assert!(st.cert.is_none());
+        assert_eq!(rx.try_recv(), Ok(true));
+        assert!(st.log.last().unwrap().contains("aceito automaticamente"));
     }
 
     /// "Copiar diagnóstico" fecha o menu e deixa o texto na fila da
