@@ -70,6 +70,8 @@ pub enum Message {
     ConfirmCert(CertPrompt),
     /// Estado da sessao mudou (conectou, trocou de link…).
     SessionChanged(Arc<Session>),
+    /// Abrir/fechar "Detalhes da conexão (log)".
+    LogToggled,
     /// Sessao terminou; texto final para o status.
     Finished(String),
     /// A janela iced abriu (guardamos o id para mostrar/esconder/fechar).
@@ -206,6 +208,7 @@ impl fmt::Debug for Message {
             Message::Notify(t, b) => f.debug_tuple("Notify").field(t).field(b).finish(),
             Message::ConfirmCert(c) => f.debug_tuple("ConfirmCert").field(c).finish(),
             Message::SessionChanged(_) => f.write_str("SessionChanged"),
+            Message::LogToggled => f.write_str("LogToggled"),
             Message::Finished(t) => f.debug_tuple("Finished").field(t).finish(),
             Message::WindowOpened(_) => f.write_str("WindowOpened"),
             Message::WindowEvent(id, ev) => {
@@ -466,6 +469,12 @@ pub struct AppState {
     /// Texto de diagnostico aguardando a area de transferencia
     /// (o `update` do main transforma em tarefa do iced).
     pub pending_clipboard: Option<String>,
+    /// "Detalhes da conexão (log)" aberto (Python: expander, fechado).
+    pub log_open: bool,
+    /// Esconder a janela agora (conectou e "Esconder a janela ao conectar").
+    pub pending_hide: bool,
+    /// Ja' escondeu nesta sessao (so' na primeira vez que conecta).
+    pub hid_for_session: bool,
     /// `--screenshots`: passos do roteiro esperando o update do main.
     pub shots_queue: Vec<crate::shots::Event>,
     /// Versao nova descoberta na verificacao (Python `self.update_info`).
@@ -535,6 +544,9 @@ impl AppState {
             update_done: None,
             update_fetcher: Arc::new(crate::update::Http),
             shots_queue: Vec::new(),
+            log_open: false,
+            pending_hide: false,
+            hid_for_session: false,
         }
     }
 
@@ -582,6 +594,9 @@ impl AppState {
             update_done: None,
             update_fetcher: Arc::new(crate::update::Http),
             shots_queue: Vec::new(),
+            log_open: false,
+            pending_hide: false,
+            hid_for_session: false,
         }
     }
 
@@ -601,9 +616,23 @@ impl AppState {
             Message::CloseToken => self.token = None,
             Message::Notify(t, b) => self.pending_notify = Some((t, b)),
             Message::ConfirmCert(p) => self.cert = Some(p),
-            Message::SessionChanged(s) => self.session = Some(s),
+            Message::SessionChanged(s) => {
+                // Python: conectou + bandeja disponivel + preferencia ligada
+                // => a janela vai para a bandeja (uma vez por sessao)
+                if s.connected()
+                    && !self.hid_for_session
+                    && self.tray.is_some()
+                    && self.pref_bool("hide_on_connect")
+                {
+                    self.hid_for_session = true;
+                    self.pending_hide = true;
+                }
+                self.session = Some(s);
+            }
+            Message::LogToggled => self.log_open = !self.log_open,
             Message::Finished(msg) => {
                 self.session = None;
+                self.hid_for_session = false;
                 self.token = None;
                 self.cert = None;
                 self.status = msg;
@@ -1069,7 +1098,8 @@ impl AppState {
     pub fn disconnect(&mut self) {
         if let Some(s) = self.session.clone() {
             self.status = "Desconectando…".into();
-            s.stop("Desconectando…");
+            // a mensagem final fica na tela quando a sessao termina
+            s.stop("Desconectado");
         }
     }
 

@@ -389,8 +389,11 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
             state.pump_once(Message::Wake);
         }
+        // sem bandeja (CI) a janela nao se esconde ao conectar (Python idem)
+        assert!(!state.pending_hide);
         // e desconecta pelo botao, como no roteiro
         state.pump_once(Message::ConnectClicked);
+        assert_eq!(state.status, "Desconectando…");
         let t0 = std::time::Instant::now();
         while state.session.is_some() {
             assert!(
@@ -400,6 +403,8 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
             state.pump_once(Message::Wake);
         }
+        // a mensagem final fica na tela (ficava "Desconectando…" para sempre)
+        assert_eq!(state.status, "Desconectado");
         let _ = std::fs::remove_file(&state.config.path);
     }
 

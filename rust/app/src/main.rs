@@ -31,7 +31,7 @@ mod winsecrets;
 
 use iced::alignment::Vertical;
 use iced::widget::{
-    checkbox, column, combo_box, container, scrollable, space, text, text_input, tooltip, MouseArea,
+    checkbox, column, combo_box, container, scrollable, space, text, tooltip, MouseArea,
 };
 use iced::window;
 use iced::{border, Alignment, Background, Color, Element, Font, Length, Size, Subscription, Task};
@@ -133,6 +133,12 @@ fn update(state: &mut AppState, message: Message) -> Task<Message> {
         // area de transferencia; o texto ja' esta' redigido pelo core
         return iced::clipboard::write(text);
     }
+    if state.pending_hide {
+        state.pending_hide = false;
+        if let Some(id) = state.window {
+            return window::set_mode(id, window::Mode::Hidden);
+        }
+    }
     if state.pending_show {
         state.pending_show = false;
         return state.show_window_task();
@@ -152,6 +158,47 @@ fn subscription(state: &AppState) -> Subscription<Message> {
 }
 
 /// Cor da paleta do core (fonte unica: `theme.py` do Python).
+/// Logo do cabecalho (pixels RGBA 64x64 gerados do icone do projeto, para
+/// nao precisar de decodificador de PNG).
+fn logo() -> iced::widget::image::Handle {
+    static LOGO: std::sync::OnceLock<iced::widget::image::Handle> = std::sync::OnceLock::new();
+    LOGO.get_or_init(|| {
+        iced::widget::image::Handle::from_rgba(
+            64,
+            64,
+            &include_bytes!("../assets/logo-64.rgba")[..],
+        )
+    })
+    .clone()
+}
+
+/// Campo de texto no visual do app (Python: entry branco, borda cinza,
+/// borda na cor da marca com foco; apagado quando desativado).
+fn field<'a>(dark: bool, placeholder: &str, value: &str) -> iced::widget::TextInput<'a, Message> {
+    use iced::widget::text_input::{Status, Style};
+    iced::widget::text_input(placeholder, value).style(move |_, status| {
+        let focused = matches!(status, Status::Focused { .. });
+        let disabled = matches!(status, Status::Disabled);
+        Style {
+            background: Background::Color(pal(
+                dark,
+                if disabled {
+                    "input_disabled"
+                } else {
+                    "input_bg"
+                },
+            )),
+            border: border::rounded(8)
+                .width(1)
+                .color(pal(dark, if focused { "brand" } else { "input_border" })),
+            icon: pal(dark, "muted"),
+            placeholder: pal(dark, "faint"),
+            value: pal(dark, if disabled { "faint" } else { "text" }),
+            selection: pal(dark, "selection_text_bg"),
+        }
+    })
+}
+
 fn pal(dark: bool, key: &str) -> Color {
     crate::theme::color(dark, key)
 }
@@ -199,7 +246,7 @@ fn small_button(
         .padding([6, 14])
         .style(move |_| iced::widget::container::Style {
             background: Some(Background::Color(bg)),
-            border: border::rounded(8).color(line),
+            border: border::rounded(8).width(1).color(line),
             ..Default::default()
         });
     MouseArea::new(el).on_press(msg).into()
@@ -264,8 +311,19 @@ fn profile_row<'a>(state: &'a AppState, name: String) -> Element<'a, Message> {
             },
         ),
     );
+    // Python: barra de 4 px na cor da marca a esquerda da linha selecionada
+    let brand = pal(dark, "brand");
+    let bar = container(space::Space::new())
+        .width(4)
+        .height(26)
+        .style(move |_| iced::widget::container::Style {
+            background: selected.then_some(Background::Color(brand)),
+            border: border::rounded(2),
+            ..Default::default()
+        });
     let el = container(
         iced::widget::row![
+            bar,
             iced::widget::column![
                 text(name.clone()).size(15),
                 text(sub).size(12).color(pal(dark, "muted"))
@@ -313,7 +371,7 @@ fn tiny_button<'a>(
         .padding([5, 12])
         .style(move |_| iced::widget::container::Style {
             background: Some(Background::Color(bgc)),
-            border: border::rounded(8).color(pal(dark, "border")),
+            border: border::rounded(8).width(1).color(pal(dark, "border")),
             ..Default::default()
         });
     let el = match msg {
@@ -377,7 +435,7 @@ fn editor_view<'a>(state: &'a AppState) -> Element<'a, Message> {
     let card1 = iced::widget::column![
         iced::widget::row![
             text("Nome").size(13).color(pal(dark, "muted")),
-            text_input("ex.: Prefeitura de Exemplo", &e.name)
+            field(dark, "ex.: Prefeitura de Exemplo", &e.name)
                 .on_input(Message::EditorName)
                 .padding(8)
                 .width(Length::Fill)
@@ -386,7 +444,7 @@ fn editor_view<'a>(state: &'a AppState) -> Element<'a, Message> {
         .align_y(Vertical::Center),
         iced::widget::row![
             text("Usuário").size(13).color(pal(dark, "muted")),
-            text_input("usuário da VPN", &e.user)
+            field(dark, "usuário da VPN", &e.user)
                 .on_input(Message::EditorUser)
                 .padding(8)
                 .width(Length::Fill)
@@ -395,7 +453,7 @@ fn editor_view<'a>(state: &'a AppState) -> Element<'a, Message> {
         .align_y(Vertical::Center),
         iced::widget::row![
             text("Senha").size(13).color(pal(dark, "muted")),
-            text_input("em branco: perguntar ao conectar", &e.pw)
+            field(dark, "em branco: perguntar ao conectar", &e.pw)
                 .secure(true)
                 .on_input(Message::EditorPw)
                 .padding(8)
@@ -435,13 +493,13 @@ fn editor_view<'a>(state: &'a AppState) -> Element<'a, Message> {
                     .size(12)
                     .color(pal(dark, if i == 0 { "text" } else { "muted" }))
                     .width(Length::Fixed(68.0)),
-                text_input("vpn.cliente.com.br ou 203.0.113.10", &r.host)
+                field(dark, "vpn.cliente.com.br ou 203.0.113.10", &r.host)
                     .on_input(move |t| Message::EditorRowHost(i, t))
                     .on_submit(Message::EditorRowEnter(i))
                     .padding(8)
                     .width(Length::Fill),
                 text(":").size(13).color(pal(dark, "muted")),
-                text_input("443", &r.port)
+                field(dark, "443", &r.port)
                     .on_input(move |t| Message::EditorRowPort(i, t))
                     .padding([8, 6])
                     .width(Length::Fixed(52.0)),
@@ -474,7 +532,7 @@ fn editor_view<'a>(state: &'a AppState) -> Element<'a, Message> {
         } else {
             (pal(dark, "faint"), pal(dark, "card"))
         };
-        let el = container(text("＋ Adicionar link de reserva").size(13).color(fgc))
+        let el = container(text("+ Adicionar link de reserva").size(13).color(fgc))
             .padding([6, 14])
             .style(move |_| iced::widget::container::Style {
                 background: Some(Background::Color(bgc)),
@@ -507,10 +565,10 @@ fn editor_view<'a>(state: &'a AppState) -> Element<'a, Message> {
         card(card1, dark),
         card(card2, dark),
         iced::widget::row![
-            space::Space::new(),
+            space::horizontal(),
             small_button(
                 "Cancelar",
-                pal(dark, "hover"),
+                pal(dark, "card"),
                 pal(dark, "text"),
                 pal(dark, "border"),
                 Message::EditorCancel
@@ -621,10 +679,11 @@ fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
     // cabecalho: titulo a esquerda + ☰ + selo a direita (Python `header`)
     items.push(
         iced::widget::row![
+            iced::widget::image(logo()).width(30).height(30),
             text(autostart::APP_NAME).size(20),
-            space::Space::new(),
+            space::horizontal(),
+            pill(state),
             icon_button(dark, "☰", "Menu", Some(Message::MenuToggled)),
-            pill(state)
         ]
         .spacing(8)
         .align_y(Vertical::Center)
@@ -704,7 +763,7 @@ fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
             iced::widget::column![
                 text(format!("{}\nInsira o token:", s.name())).size(14),
                 space::Space::new().height(6),
-                text_input("código", &state.token_field)
+                field(dark, "código", &state.token_field)
                     .on_input(Message::TokenChanged)
                     .on_submit(Message::TokenSend)
                     .padding(8),
@@ -739,10 +798,10 @@ fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
     // enquanto ha sessao ativa)
     let mut conns = iced::widget::column![iced::widget::row![
         text("Conexões").size(16),
-        space::Space::new(),
+        space::horizontal(),
         tiny_button(
             dark,
-            "＋ Nova",
+            "+ Nova",
             "hover",
             "text",
             "Nova conexão",
@@ -759,7 +818,7 @@ fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
         tiny_button(
             dark,
             "Excluir",
-            "danger_bg",
+            "hover",
             "danger_fg",
             "Excluir a conexão selecionada",
             (!busy).then_some(Message::EditorDelete)
@@ -769,7 +828,7 @@ fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
     .align_y(Vertical::Center),];
     if names.is_empty() {
         conns = conns.push(
-            container(text("Nenhuma conexão ainda.\nClique em ＋ Nova ou importe o backup do FortiClient (menu ☰).").size(13).color(pal(dark, "muted")))
+            container(text("Nenhuma conexão ainda.\nClique em + Nova ou importe o backup do FortiClient (menu ☰).").size(13).color(pal(dark, "muted")))
                 .width(Length::Fill)
                 .align_x(Alignment::Center)
                 .padding([16, 0]),
@@ -778,7 +837,7 @@ fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
         let search_on = |t: String| Message::SearchChanged(t);
         let search = if busy { None } else { Some(search_on) };
         conns = conns.push(
-            text_input("Buscar cliente…", &state.search)
+            field(dark, "Buscar cliente…", &state.search)
                 .on_input_maybe(search)
                 .padding(8),
         );
@@ -812,7 +871,7 @@ fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
         iced::widget::column![
             iced::widget::row![
                 text("Usuário").size(13).color(pal(dark, "muted")),
-                text_input("usuário da VPN", &state.user_field)
+                field(dark, "usuário da VPN", &state.user_field)
                     .on_input_maybe(user)
                     .padding(8)
                     .width(Length::Fill)
@@ -821,7 +880,7 @@ fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
             .align_y(Vertical::Center),
             iced::widget::row![
                 text("Senha").size(13).color(pal(dark, "muted")),
-                text_input("senha", &state.pw_field)
+                field(dark, "senha", &state.pw_field)
                     .secure(true)
                     .on_input_maybe(pw)
                     .on_submit_maybe(pw_submit)
@@ -846,8 +905,19 @@ fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
         dark,
     ));
 
-    // log da conexao (Python: expander "Detalhes da conexão (log)")
-    if !state.log.is_empty() {
+    // log da conexao (Python: expander "Detalhes da conexão (log)", fechado
+    // por padrao: abrir sozinho empurrava a lista e escondia a conexao ativa)
+    let arrow = if state.log_open { "▾" } else { "▸" };
+    items.push(
+        MouseArea::new(
+            text(format!("{arrow}  Detalhes da conexão (log)"))
+                .size(13)
+                .color(pal(dark, "muted")),
+        )
+        .on_press(Message::LogToggled)
+        .into(),
+    );
+    if state.log_open {
         let lines: Vec<Element<'a, Message>> = state
             .log
             .iter()
@@ -860,29 +930,24 @@ fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
             .map(|l| text(l).size(12).font(Font::MONOSPACE).into())
             .collect();
         items.push(card(
-            iced::widget::column![
-                text("Detalhes da conexão (log)")
-                    .size(13)
-                    .color(pal(dark, "muted")),
-                {
-                    let bgc = pal(dark, "log_bg");
-                    // ancora no fim: como um terminal, mostra as ultimas linhas
-                    scrollable(
-                        container(column(lines).spacing(2).padding(8))
-                            .width(Length::Fill)
-                            .style(move |_| iced::widget::container::Style {
-                                background: Some(Background::Color(bgc)),
-                                border: border::rounded(8),
-                                ..Default::default()
-                            }),
-                    )
-                    .height(160)
-                    .direction(iced::widget::scrollable::Direction::Vertical(
-                        iced::widget::scrollable::Scrollbar::new()
-                            .anchor(iced::widget::scrollable::Anchor::End),
-                    ))
-                }
-            ]
+            iced::widget::column![{
+                let bgc = pal(dark, "log_bg");
+                // ancora no fim: como um terminal, mostra as ultimas linhas
+                scrollable(
+                    container(column(lines).spacing(2).padding(8))
+                        .width(Length::Fill)
+                        .style(move |_| iced::widget::container::Style {
+                            background: Some(Background::Color(bgc)),
+                            border: border::rounded(8),
+                            ..Default::default()
+                        }),
+                )
+                .height(160)
+                .direction(iced::widget::scrollable::Direction::Vertical(
+                    iced::widget::scrollable::Scrollbar::new()
+                        .anchor(iced::widget::scrollable::Anchor::End),
+                ))
+            }]
             .spacing(6),
             dark,
         ));

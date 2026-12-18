@@ -25,7 +25,7 @@ tempfile = "3"
 # deixa esconder/mostrar — necessario para "fechar -> minimizar na bandeja".
 # `smol` (MIT) e' o runtime do executor; sem ele o backend "null" nao
 # desperta a janela.
-iced = { version = "0.14", features = ["smol"] }
+iced = { version = "0.14", features = ["smol", "image-without-codecs"] }
 # ksni (Unlicense): bandeja via StatusNotifierItem; API blocking roda o
 # servico em uma thread propria (zbus/tokio internos), sem tocar na UI.
 ksni = { version = "0.3", features = ["blocking"] }
