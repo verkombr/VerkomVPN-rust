@@ -45,10 +45,17 @@ impl Loop {
     }
 
     /// Roda a fila de eventos postados por outras threads (thread principal).
+    ///
+    /// A trava da fila e' solta antes de rodar cada evento: um evento pode
+    /// postar outro (o backend responde na hora, o servico cai no meio da
+    /// conexao…) e segurar a trava travaria a interface para sempre.
     pub fn drain(&self) {
-        let mut q = self.pending.lock().unwrap();
-        while let Some(f) = q.pop_front() {
-            f();
+        loop {
+            let next = self.pending.lock().unwrap().pop_front();
+            match next {
+                Some(f) => f(),
+                None => break,
+            }
         }
     }
 
@@ -69,18 +76,25 @@ impl Loop {
     }
 
     /// Dispara os timers vencidos (thread principal).
+    ///
+    /// Como no `drain`, os timers vencidos saem da tabela e a trava e' solta
+    /// antes de rodar: um timer pode agendar ou cancelar outro.
     pub fn due(&self) {
         let now = Instant::now();
-        let mut t = self.timers.lock().unwrap();
-        let due: Vec<u64> = t
-            .iter()
-            .filter(|(_, (at, _))| *at <= now)
-            .map(|(&id, _)| id)
-            .collect();
-        for id in due {
-            if let Some((_, f)) = t.remove(&id) {
-                f();
-            }
+        let ready: Vec<Box<dyn FnOnce() + Send>> = {
+            let mut t = self.timers.lock().unwrap();
+            let ids: Vec<u64> = t
+                .iter()
+                .filter(|(_, (at, _))| *at <= now)
+                .map(|(&id, _)| id)
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| t.remove(&id))
+                .map(|(_, f)| f)
+                .collect()
+        };
+        for f in ready {
+            f();
         }
     }
 }
@@ -105,6 +119,56 @@ impl CoreLoop for Loop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Um evento que posta outro nao pode travar a interface (travava).
+    #[test]
+    fn event_posting_another_event_does_not_deadlock() {
+        let lp = Loop::new();
+        let hits = Arc::new(AtomicU64::new(0));
+        let (lp2, h) = (lp.clone(), hits.clone());
+        CoreLoop::post(
+            &*lp,
+            Box::new(move || {
+                h.fetch_add(1, Ordering::SeqCst);
+                let h2 = h.clone();
+                CoreLoop::post(
+                    &*lp2,
+                    Box::new(move || {
+                        h2.fetch_add(1, Ordering::SeqCst);
+                    }),
+                );
+            }),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            lp.drain();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("o drain travou com um evento postando outro");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    /// Um timer que agenda e cancela outro nao pode travar a interface.
+    #[test]
+    fn timer_scheduling_another_timer_does_not_deadlock() {
+        let lp = Loop::new();
+        let lp2 = lp.clone();
+        lp.call_later(
+            0,
+            Box::new(move || {
+                let id = lp2.call_later(60, Box::new(|| {}));
+                CoreLoop::cancel(&*lp2, id);
+            }),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            lp.due();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("o due travou com um timer agendando outro");
+    }
 
     #[test]
     fn post_runs_on_drain() {

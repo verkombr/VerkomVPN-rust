@@ -73,7 +73,11 @@ pub fn requested() -> Option<PathBuf> {
 /// Estado inicial: config temporario com conexoes de exemplo.
 pub fn boot(dir: PathBuf) -> (AppState, Task<Message>) {
     let _ = std::fs::create_dir_all(&dir);
-    let cfg_dir = std::env::temp_dir().join(format!("verkomvpn-capturas-{}", std::process::id()));
+    // pasta propria a cada execucao (os testes rodam em paralelo no mesmo processo)
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let cfg_dir =
+        std::env::temp_dir().join(format!("verkomvpn-capturas-{}-{n}", std::process::id()));
     let _ = std::fs::create_dir_all(&cfg_dir);
     let mut config = Config::new(cfg_dir.join("config.json"));
     config.data = json!({
@@ -344,16 +348,20 @@ fn adler32(data: &[u8]) -> u32 {
 mod tests {
     use super::*;
 
+    /// O roteiro e' global: os testes que chamam `boot` rodam um de cada vez.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
     /// O passo agendado pelo roteiro precisa chegar a fila que o `update`
     /// do main executa (foi o que travou a primeira versao no CI).
     #[test]
     fn scheduled_step_reaches_the_update_queue() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let (mut state, _task) = boot(dir.path().to_path_buf());
         assert!(state.config.profiles().contains_key(DEMO_NAME));
         let t0 = std::time::Instant::now();
         while state.shots_queue.is_empty() {
-            assert!(t0.elapsed().as_secs() < 6, "o primeiro passo nao chegou");
+            assert!(t0.elapsed().as_secs() < 30, "o primeiro passo nao chegou");
             std::thread::sleep(std::time::Duration::from_millis(100));
             state.pump_once(Message::Wake);
         }
@@ -362,6 +370,36 @@ mod tests {
         let ev = state.shots_queue.remove(0);
         let _ = handle(&mut state, ev);
         assert_eq!(state.selected.as_deref(), Some(DEMO_NAME));
+        let _ = std::fs::remove_file(&state.config.path);
+    }
+
+    /// O passo "conectar" (que travou no CI) chega a "Conectado".
+    #[test]
+    fn demo_connect_reaches_connected() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, _task) = boot(dir.path().to_path_buf());
+        connect_demo(&mut state);
+        let t0 = std::time::Instant::now();
+        while !state.session.as_ref().is_some_and(|s| s.connected()) {
+            assert!(
+                t0.elapsed().as_secs() < 30,
+                "a sessao de exemplo nao conectou"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            state.pump_once(Message::Wake);
+        }
+        // e desconecta pelo botao, como no roteiro
+        state.pump_once(Message::ConnectClicked);
+        let t0 = std::time::Instant::now();
+        while state.session.is_some() {
+            assert!(
+                t0.elapsed().as_secs() < 30,
+                "a sessao de exemplo nao desconectou"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            state.pump_once(Message::Wake);
+        }
         let _ = std::fs::remove_file(&state.config.path);
     }
 
