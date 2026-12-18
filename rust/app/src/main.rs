@@ -1211,7 +1211,7 @@ fn app_style(dark: bool) -> iced::theme::Style {
 #[cfg(windows)]
 fn round_corners(id: window::Id) -> Task<Message> {
     window::run(id, |w| {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use raw_window_handle::RawWindowHandle;
         use windows_sys::Win32::Graphics::Dwm::{
             DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
         };
