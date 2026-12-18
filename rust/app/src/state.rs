@@ -190,6 +190,8 @@ pub enum Message {
     /// Menu ☰: "Importar backup do FortiClient…" (abre o seletor de
     /// arquivo; Python `_on_open_backup`).
     ImportBackup,
+    /// Menu ☰ (Windows): "Importar do FortiClient instalado" (registro).
+    ImportInstalledFortiClient,
     /// Seletor de arquivo respondeu: caminho do `.conf` (ou `None` =
     /// cancelado; Python `_on_backup_chosen`).
     BackupChosen(Option<std::path::PathBuf>),
@@ -297,6 +299,7 @@ impl fmt::Debug for Message {
             Message::MenuAbout => f.write_str("MenuAbout"),
             Message::AboutClosed => f.write_str("AboutClosed"),
             Message::ImportBackup => f.write_str("ImportBackup"),
+            Message::ImportInstalledFortiClient => f.write_str("ImportInstalledFortiClient"),
             Message::BackupChosen(_) => f.write_str("BackupChosen"),
             Message::MenuCheckUpdatesNow => f.write_str("MenuCheckUpdatesNow"),
             Message::UpdateCheckTimer => f.write_str("UpdateCheckTimer"),
@@ -861,13 +864,27 @@ impl AppState {
                 let loop_ = self.loop_.clone();
                 std::thread::spawn(move || {
                     let file = rfd::FileDialog::new()
-                        .set_title("Importar backup do FortiClient (.conf)")
-                        .add_filter("Backup do FortiClient", &["conf"])
+                        .set_title("Importar do FortiClient (backup ou .reg)")
+                        .add_filter("Backup do FortiClient", &["conf", "xml", "reg"])
+                        .add_filter("Todos os arquivos", &["*"])
                         .pick_file();
                     loop_.post_message(Message::BackupChosen(file));
                 });
             }
             Message::BackupChosen(path) => self.import_backup(path),
+            Message::ImportInstalledFortiClient => {
+                self.menu_open = false;
+                match crate::fcreg::installed_tunnels() {
+                    Ok(pairs) if pairs.is_empty() => {
+                        self.status =
+                            "Nenhuma conexão SSL-VPN encontrada no FortiClient deste computador."
+                                .into();
+                    }
+                    Ok(pairs) => self
+                        .import_profiles(verkomvpn_core::forticlient::profiles_from_servers(pairs)),
+                    Err(e) => self.status = e,
+                }
+            }
             Message::MenuCheckUpdatesNow => {
                 self.menu_open = false;
                 self.start_check(true);
@@ -1074,14 +1091,22 @@ impl AppState {
         let Some(path) = path else {
             return; // Python: `GLib.Error` (cancelar) -> return
         };
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
             Err(e) => {
-                self.status = format!("Erro lendo o backup: {e}");
+                self.status = format!("Erro lendo o arquivo: {e}");
                 return;
             }
         };
-        let imported = verkomvpn_core::forticlient::parse_forticlient_backup(&text);
+        // XML (UTF-8/UTF-16) ou .reg; o backup com senha e' cifrado
+        match verkomvpn_core::forticlient::parse_backup_bytes(&bytes) {
+            Ok(imported) => self.import_profiles(imported),
+            Err(msg) => self.status = msg,
+        }
+    }
+
+    /// Junta as conexoes importadas (as que ja existem nao mudam).
+    fn import_profiles(&mut self, imported: serde_json::Map<String, Value>) {
         let map = match self
             .config
             .data
@@ -1093,12 +1118,17 @@ impl AppState {
         };
         let new = verkomvpn_core::forticlient::merge_profiles(map, &imported);
         let _ = self.config.save(); // Python: sem tratamento de erro
-        self.status = format!(
-            "{} conexões novas importadas ({} já existiam e não foram \
-             alteradas).",
-            new.len(),
-            imported.len() - new.len(),
-        );
+        let (n, old) = (new.len(), imported.len() - new.len());
+        let novas = match n {
+            0 => "Nenhuma conexão nova".to_string(),
+            1 => "1 conexão nova importada".to_string(),
+            n => format!("{n} conexões novas importadas"),
+        };
+        self.status = match old {
+            0 => format!("{novas}."),
+            1 => format!("{novas} (1 já existia e não foi alterada)."),
+            o => format!("{novas} ({o} já existiam e não foram alteradas)."),
+        };
     }
 
     /// Nomes visiveis na lista: ordenados por minúsculas + filtro da busca
@@ -2825,8 +2855,7 @@ mod tests {
         );
         assert_eq!(
             st.status,
-            "1 conexões novas importadas (1 já existiam e não foram \
-             alteradas)."
+            "1 conexão nova importada (1 já existia e não foi alterada)."
         );
         let disk = std::fs::read_to_string(st.config.path).unwrap();
         assert!(disk.contains("Novo Cliente"));
@@ -2852,11 +2881,44 @@ mod tests {
         let missing = tmp.path().join("nao-existe.conf");
         st.apply(Message::BackupChosen(Some(missing)));
         assert!(
-            st.status.starts_with("Erro lendo o backup: "),
+            st.status.starts_with("Erro lendo o arquivo: "),
             "status: {0:?}",
             st.status
         );
         assert!(!st.config.data["profiles"].get("Novo Cliente").is_some());
+    }
+
+    /// Backup com senha (cifrado): o status explica as alternativas; o
+    /// `.reg` exportado do registro do Windows importa as conexoes.
+    #[test]
+    fn encrypted_backup_and_reg_export() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        let enc = tmp.path().join("backup.conf");
+        std::fs::write(
+            &enc,
+            (0..300u32)
+                .map(|i| (i * 31 % 253) as u8)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        st.apply(Message::BackupChosen(Some(enc)));
+        assert!(st.status.contains("protegido por senha"), "{}", st.status);
+
+        let reg = tmp.path().join("tunnels.reg");
+        std::fs::write(
+            &reg,
+            "Windows Registry Editor Version 5.00\r\n\r\n\
+             [HKEY_LOCAL_MACHINE\\SOFTWARE\\Fortinet\\FortiClient\\Sslvpn\\Tunnels\\Cliente Reg]\r\n\
+             \"Server\"=\"vpn.reg.exemplo.com:10443\"\r\n",
+        )
+        .unwrap();
+        st.apply(Message::BackupChosen(Some(reg)));
+        assert_eq!(
+            st.config.profiles()["Cliente Reg"]["gateways"],
+            json!(["vpn.reg.exemplo.com:10443"])
+        );
+        assert_eq!(st.status, "1 conexão nova importada.");
     }
 
     /// `/etc/os-release` presente: nome do sistema com o kernel

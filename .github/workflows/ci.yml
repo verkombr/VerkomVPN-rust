@@ -260,6 +260,7 @@ jobs:
           Copy-Item "$rel\VerkomVPN-Service.exe" "$stage\service\VerkomVPN-Rust-Service.exe"
           Copy-Item "$rel\verkomvpn-app.exe" "$stage\VerkomVPN-Rust.exe"
           Copy-Item "build\windows\stage\openconnect" "$stage\openconnect" -Recurse
+          Copy-Item "packaging\windows\verkomvpn.ico" "$stage\verkomvpn.ico"
           & "$stage\service\VerkomVPN-Rust-Service.exe" --selftest
           if ($LASTEXITCODE -ne 0) { throw "autoteste do servico de teste falhou (codigo $LASTEXITCODE)" }
           Get-ChildItem $stage -Recurse -File | Format-Table FullName, Length
@@ -288,7 +289,7 @@ jobs:
           if ($svc.Status -ne "Running") { throw "o servico de teste nao esta rodando" }
           if (Get-Service VerkomVPN -ErrorAction SilentlyContinue) { throw "a versao de teste criou o servico VerkomVPN (o da Python)" }
           $dir = Join-Path $env:ProgramFiles "VerkomVPN Rust Teste"
-          foreach ($f in "VerkomVPN-Rust.exe", "service\VerkomVPN-Rust-Service.exe", "openconnect\openconnect.exe", "openconnect\wintun.dll") {
+          foreach ($f in "VerkomVPN-Rust.exe", "verkomvpn.ico", "service\VerkomVPN-Rust-Service.exe", "openconnect\openconnect.exe", "openconnect\wintun.dll") {
             if (-not (Test-Path (Join-Path $dir $f))) { throw "faltou $f na instalacao" }
           }
           $p = Start-Process (Join-Path $dir "unins000.exe") -PassThru -Wait -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"

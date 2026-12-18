@@ -1,4 +1,4 @@
-//! App VerkomVPN (fase 2): janela e bandeja no Linux.
+//! App VerkomVPN: janela e bandeja (Linux e Windows).
 //!
 //! A janela e o iced (MIT); o trabalho pesado (sessao, protocolo,
 //! atualizacoes, diagnostico) fica em `verkomvpn-core`. O cliente roda no
@@ -8,6 +8,10 @@
 //! escondida e a bandeja continua ("Mostrar" traz de volta); `Sair` no
 //! menu da bandeja e que encerra de verdade. `--hidden` inicia sem
 //! mostrar a janela (autostart). `--version` sai antes de abrir janela.
+//!
+//! No Windows o build release e' um programa de janela: sem console junto
+//! (antes abria um terminal, e fechar o terminal derrubava o app).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod anim;
 mod autostart;
@@ -18,6 +22,7 @@ mod loop_;
 // chaveiro do Linux; no Windows a fachada `pw` delega ao `winsecrets`
 #[cfg(all(test, windows))]
 mod e2e_windows;
+mod fcreg;
 mod pw;
 #[cfg(not(windows))]
 mod secrets;
@@ -81,6 +86,9 @@ fn window_settings() -> window::Settings {
         size: Size::new(480.0, 740.0),
         min_size: Some(Size::new(400.0, 560.0)),
         exit_on_close_request: false,
+        // icone da janela (barra de tarefas/Alt+Tab no Windows, X11 no Linux)
+        icon: window::icon::from_rgba(include_bytes!("../assets/logo-64.rgba").to_vec(), 64, 64)
+            .ok(),
         ..window::Settings::default()
     }
 }
@@ -1526,6 +1534,16 @@ fn menu_column<'a>(state: &'a AppState) -> iced::widget::Column<'a, Message> {
             "Importar backup do FortiClient…".into(),
             Message::ImportBackup
         ),
+        // so' no Windows: le as VPNs do registro do FortiClient instalado
+        if cfg!(windows) {
+            menu_row(
+                dark,
+                "Importar do FortiClient instalado".into(),
+                Message::ImportInstalledFortiClient,
+            )
+        } else {
+            space::Space::new().height(0).into()
+        },
         menu_row(
             dark,
             "Verificar atualizações agora".into(),

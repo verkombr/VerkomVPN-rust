@@ -32,7 +32,8 @@ DisableProgramGroupPage=yes
 DisableDirPage=auto
 OutputDir={#OutputDir}
 OutputBaseFilename=VerkomVPN-Rust-Teste-Setup-{#AppVersion}
-UninstallDisplayIcon={app}\VerkomVPN-Rust.exe
+SetupIconFile=verkomvpn.ico
+UninstallDisplayIcon={app}\verkomvpn.ico
 UninstallDisplayName=VerkomVPN Rust (teste)
 Compression=lzma2/max
 SolidCompression=yes
@@ -47,14 +48,14 @@ CloseApplications=no
 Name: "ptbr"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "Criar atalho na área de trabalho"; Flags: unchecked
+Name: "desktopicon"; Description: "Criar atalho na área de trabalho"
 
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\VerkomVPN Rust (teste)"; Filename: "{app}\VerkomVPN-Rust.exe"
-Name: "{autodesktop}\VerkomVPN Rust (teste)"; Filename: "{app}\VerkomVPN-Rust.exe"; Tasks: desktopicon
+Name: "{group}\VerkomVPN Rust (teste)"; Filename: "{app}\VerkomVPN-Rust.exe"; IconFilename: "{app}\verkomvpn.ico"
+Name: "{autodesktop}\VerkomVPN Rust (teste)"; Filename: "{app}\VerkomVPN-Rust.exe"; IconFilename: "{app}\verkomvpn.ico"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\service\VerkomVPN-Rust-Service.exe"; Parameters: "--install"; \
