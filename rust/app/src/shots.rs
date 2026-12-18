@@ -44,6 +44,17 @@ enum Step {
     Quit,
 }
 
+impl Step {
+    fn label(&self) -> &'static str {
+        match self {
+            Step::Do(_) => "acao",
+            Step::Connect => "conectar",
+            Step::Shot(n) => n,
+            Step::Quit => "sair",
+        }
+    }
+}
+
 struct Script {
     dir: PathBuf,
     steps: Vec<Step>,
@@ -154,6 +165,10 @@ pub fn handle(state: &mut AppState, ev: Event) -> Task<Message> {
         }
         Event::Step => {
             let step = SCRIPT.lock().unwrap().as_mut().and_then(|s| s.steps.pop());
+            println!(
+                "capturas: passo {}",
+                step.as_ref().map_or("fim", Step::label)
+            );
             match step {
                 Some(Step::Do(m)) => {
                     state.pump_once(m);
@@ -328,6 +343,27 @@ fn adler32(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// O passo agendado pelo roteiro precisa chegar a fila que o `update`
+    /// do main executa (foi o que travou a primeira versao no CI).
+    #[test]
+    fn scheduled_step_reaches_the_update_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, _task) = boot(dir.path().to_path_buf());
+        assert!(state.config.profiles().contains_key(DEMO_NAME));
+        let t0 = std::time::Instant::now();
+        while state.shots_queue.is_empty() {
+            assert!(t0.elapsed().as_secs() < 6, "o primeiro passo nao chegou");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            state.pump_once(Message::Wake);
+        }
+        assert!(matches!(state.shots_queue[0], Event::Step));
+        // o primeiro passo seleciona a conexao de exemplo
+        let ev = state.shots_queue.remove(0);
+        let _ = handle(&mut state, ev);
+        assert_eq!(state.selected.as_deref(), Some(DEMO_NAME));
+        let _ = std::fs::remove_file(&state.config.path);
+    }
 
     #[test]
     fn crc_and_adler_known_values() {

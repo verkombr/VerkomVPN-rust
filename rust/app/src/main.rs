@@ -106,6 +106,14 @@ fn update(state: &mut AppState, message: Message) -> Task<Message> {
     };
     state.pump_once(message);
     state.sync_tray();
+    if !state.shots_queue.is_empty() {
+        let evs: Vec<_> = std::mem::take(&mut state.shots_queue);
+        return Task::batch(
+            evs.into_iter()
+                .map(|ev| shots::handle(state, ev))
+                .collect::<Vec<_>>(),
+        );
+    }
     if let Some(id) = hide_on_close {
         // fechar = esconder na bandeja; mas se "Sair" veio no mesmo
         // ciclo, o runtime encerra de vez

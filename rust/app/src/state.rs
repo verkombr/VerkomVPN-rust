@@ -466,6 +466,8 @@ pub struct AppState {
     /// Texto de diagnostico aguardando a area de transferencia
     /// (o `update` do main transforma em tarefa do iced).
     pub pending_clipboard: Option<String>,
+    /// `--screenshots`: passos do roteiro esperando o update do main.
+    pub shots_queue: Vec<crate::shots::Event>,
     /// Versao nova descoberta na verificacao (Python `self.update_info`).
     pub update_info: Option<core_updates::UpdateInfo>,
     /// Barra "Nova versão…" escondida pelo "Depois" (Python `set_visible`);
@@ -532,6 +534,7 @@ impl AppState {
             update_running: false,
             update_done: None,
             update_fetcher: Arc::new(crate::update::Http),
+            shots_queue: Vec::new(),
         }
     }
 
@@ -578,6 +581,7 @@ impl AppState {
             update_running: false,
             update_done: None,
             update_fetcher: Arc::new(crate::update::Http),
+            shots_queue: Vec::new(),
         }
     }
 
@@ -685,8 +689,9 @@ impl AppState {
             // resto da tela so' existe com o menu aberto: abrir->fechar).
             Message::MenuToggled => self.menu_open = !self.menu_open,
             // Cada acao fecha o menu (Python: acao ativa e o dropdown cai).
-            // `--screenshots`: tratado no update do main, nunca chega aqui
-            Message::Shots(_) => {}
+            // `--screenshots`: o update do main executa (pode pedir a foto
+            // da janela, o que o apply nao consegue)
+            Message::Shots(e) => self.shots_queue.push(e),
             Message::MenuTheme(v) => {
                 self.menu_open = false;
                 self.menu_theme(&v);
