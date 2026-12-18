@@ -181,6 +181,9 @@ pub enum Message {
     SettingsCancel,
     /// Quadro de animacao (so' chega enquanto algo anima).
     Frame(iced::time::Instant),
+    /// Barra de titulo propria: arrastar, minimizar, maximizar, fechar,
+    /// redimensionar pela borda (o `update` do main executa na janela).
+    Win(WinAction),
     /// Menu ☰: "Copiar diagnóstico" (colagem; regra 7 — sem dados sensíveis).
     MenuDiagnostics,
     /// Menu ☰: "Sobre o VerkomVPN" (modal).
@@ -295,6 +298,7 @@ impl fmt::Debug for Message {
             Message::SettingsSave => f.write_str("SettingsSave"),
             Message::SettingsCancel => f.write_str("SettingsCancel"),
             Message::Frame(_) => f.write_str("Frame"),
+            Message::Win(a) => f.debug_tuple("Win").field(a).finish(),
             Message::MenuDiagnostics => f.write_str("MenuDiagnostics"),
             Message::MenuAbout => f.write_str("MenuAbout"),
             Message::AboutClosed => f.write_str("AboutClosed"),
@@ -369,6 +373,20 @@ impl fmt::Debug for Editor {
             .field("error", &self.error)
             .finish()
     }
+}
+
+/// Acoes da barra de titulo propria (a janela nao tem a do sistema).
+#[derive(Debug, Clone, Copy)]
+pub enum WinAction {
+    /// Arrastar a janela (pressionar na barra).
+    Drag,
+    Minimize,
+    /// Maximizar/restaurar (botao ou duplo clique na barra).
+    ToggleMaximize,
+    /// O ✕: o mesmo que o pedido de fechar do sistema.
+    Close,
+    /// Redimensionar pela borda/canto.
+    Resize(iced::window::Direction),
 }
 
 /// Chave do chaveiro da senha padrao das conexoes novas (nao pode ser
@@ -501,6 +519,8 @@ pub struct AppState {
     pub quitting: bool,
     /// "Sair" com sessao ativa: ate' quando esperar o logout limpo.
     pub quit_deadline: Option<std::time::Instant>,
+    /// Janela maximizada (o botao mostra "restaurar").
+    pub maximized: bool,
     /// `--hidden`: a bandeja mostra a janela quando o usuario pedir.
     pub pending_show: bool,
     /// Preferencia de tema da config (`theme`: light/dark/system).
@@ -593,6 +613,7 @@ impl AppState {
             tray: None,
             quitting: false,
             quit_deadline: None,
+            maximized: false,
             pending_show: false,
             system_mode: iced::theme::Mode::default(),
             selected: None,
@@ -645,6 +666,7 @@ impl AppState {
             tray: None,
             quitting: false,
             quit_deadline: None,
+            maximized: false,
             pending_show: false,
             system_mode: iced::theme::Mode::default(),
             selected: None,
@@ -731,7 +753,10 @@ impl AppState {
                 // (refresh nao zera a memoria se a leitura falhar)
                 self.config.refresh();
             }
-            Message::WindowOpened(id) => self.window = Some(id),
+            Message::WindowOpened(id) => {
+                self.window = Some(id);
+                self.maximized = false;
+            }
             // `WindowEvent` e' lido no update do main (CloseRequested
             // vira set_mode Hidden); aqui so' as outras mensagens importam
             Message::WindowEvent(_, _) => {}
@@ -846,6 +871,9 @@ impl AppState {
                 );
             }
             Message::Frame(now) => self.anims.now = now,
+            // executado no `update` do main (precisa do id da janela)
+            Message::Win(WinAction::ToggleMaximize) => self.maximized = !self.maximized,
+            Message::Win(_) => {}
             Message::MenuDiagnostics => {
                 self.menu_open = false;
                 self.pending_clipboard = Some(self.diagnostics_text());

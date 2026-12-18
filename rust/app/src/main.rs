@@ -45,7 +45,7 @@ use iced::{
 };
 
 use anim::Screen;
-use state::{AppState, Message};
+use state::{AppState, Message, WinAction};
 
 fn main() -> iced::Result {
     // `--version` sai antes de abrir qualquer janela
@@ -61,7 +61,7 @@ fn main() -> iced::Result {
             .title(|_: &AppState| autostart::APP_NAME.to_string())
             .window(window_settings())
             .theme(|state: &AppState| Some(theme::iced_theme(state.dark())))
-            .style(|state, _| theme::iced_style(state.dark()))
+            .style(|state, _| app_style(state.dark()))
             .subscription(subscription)
             .run();
     }
@@ -71,7 +71,7 @@ fn main() -> iced::Result {
     iced::daemon(move || boot(hidden), update, view_window)
         .title(|_: &AppState, _id| autostart::APP_NAME.to_string())
         .theme(|state: &AppState, _id| Some(theme::iced_theme(state.dark())))
-        .style(|state, _| theme::iced_style(state.dark()))
+        .style(|state, _| app_style(state.dark()))
         .subscription(subscription)
         .run()
 }
@@ -87,6 +87,10 @@ fn window_settings() -> window::Settings {
         size: Size::new(480.0, 740.0),
         min_size: Some(Size::new(400.0, 560.0)),
         exit_on_close_request: false,
+        // sem a barra do sistema: o app desenha a sua (logo, nome e
+        // minimizar/maximizar/fechar), igual no Linux e no Windows
+        decorations: false,
+        transparent: ROUNDED,
         // icone da janela (barra de tarefas/Alt+Tab no Windows, X11 no Linux)
         icon: window::icon::from_rgba(include_bytes!("../assets/logo-64.rgba").to_vec(), 64, 64)
             .ok(),
@@ -156,6 +160,25 @@ fn update(state: &mut AppState, message: Message) -> Task<Message> {
     // o pedido de fechar chega ANTES do pump: fechar = esconder na bandeja
     let hide_on_close = match &message {
         Message::WindowEvent(id, window::Event::CloseRequested) => Some(*id),
+        // o ✕ da barra propria = o pedido de fechar do sistema
+        Message::Win(WinAction::Close) => state.window,
+        _ => None,
+    };
+    #[cfg(windows)]
+    let opened = match &message {
+        Message::WindowOpened(id) => Some(*id),
+        _ => None,
+    };
+    // barra de titulo propria: a acao vai direto para a janela (o arrastar
+    // precisa sair enquanto o botao do mouse ainda esta' apertado)
+    let win_task = match (&message, state.window) {
+        (Message::Win(a), Some(id)) => match a {
+            WinAction::Drag => Some(window::drag(id)),
+            WinAction::Minimize => Some(window::minimize(id, true)),
+            WinAction::ToggleMaximize => Some(window::toggle_maximize(id)),
+            WinAction::Resize(d) => Some(window::drag_resize(id, *d)),
+            WinAction::Close => None,
+        },
         _ => None,
     };
     state.pump_once(message);
@@ -171,6 +194,13 @@ fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 .map(|ev| shots::handle(state, ev))
                 .collect::<Vec<_>>(),
         );
+    }
+    if let Some(t) = win_task {
+        return t;
+    }
+    #[cfg(windows)]
+    if let Some(id) = opened {
+        return round_corners(id);
     }
     if let Some(id) = hide_on_close {
         // fechar = fechar a janela (o app segue na bandeja)
@@ -1035,6 +1065,324 @@ fn settings_view<'a>(state: &'a AppState) -> Element<'a, Message> {
 /// proprias; menu e dialogos ficam por cima, animados.
 fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
     let dark = state.dark();
+    let max = state.maximized;
+    // cantos de cima arredondados (Linux: a janela e' transparente e o
+    // fundo e' desenhado aqui; Windows 11: o proprio sistema arredonda)
+    let r = if max || !ROUNDED { 0.0 } else { CORNER };
+    let app = container(column![title_bar(state), body(state)])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| iced::widget::container::Style {
+            background: Some(Background::Color(pal(dark, "bg"))),
+            // contorno fino da janela (sem a moldura do sistema)
+            border: iced::Border {
+                color: pal(dark, "border"),
+                width: if max { 0.0 } else { 1.0 },
+                radius: iced::border::Radius {
+                    top_left: r,
+                    top_right: r,
+                    bottom_right: 0.0,
+                    bottom_left: 0.0,
+                },
+            },
+            ..Default::default()
+        });
+    if max {
+        return app.into();
+    }
+    // bordas invisiveis para redimensionar (sem moldura do sistema)
+    let mut layers: Vec<Element<'a, Message>> = vec![app.into()];
+    layers.extend(resize_edges());
+    iced::widget::Stack::with_children(layers)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+/// Cabecalho proprio (no lugar da barra do sistema), em duas linhas:
+/// logo + nome | minimizar/maximizar/fechar redondos; embaixo, o status
+/// da conexao | ☰. O cabecalho todo arrasta a janela e o duplo clique
+/// maximiza (os botoes pegam o clique antes).
+fn title_bar<'a>(state: &'a AppState) -> Element<'a, Message> {
+    let dark = state.dark();
+    let maximize_tip = if state.maximized {
+        "Restaurar"
+    } else {
+        "Maximizar"
+    };
+    let menu = button(
+        container(text("☰").size(15))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fixed(34.0))
+    .height(Length::Fixed(30.0))
+    .padding(0)
+    .on_press(Message::MenuToggled)
+    .style(move |_, st| {
+        use button::Status as S;
+        let hot = matches!(st, S::Hovered | S::Pressed);
+        button::Style {
+            background: Some(Background::Color(bar_button_bg(dark, hot))),
+            text_color: pal(dark, "text"),
+            border: border::rounded(8),
+            shadow: iced::Shadow::default(),
+            snap: true,
+        }
+    });
+    let controls = row![
+        win_button(dark, WinGlyph::Minimize, "Minimizar", WinAction::Minimize),
+        win_button(
+            dark,
+            if state.maximized {
+                WinGlyph::Restore
+            } else {
+                WinGlyph::Maximize
+            },
+            maximize_tip,
+            WinAction::ToggleMaximize
+        ),
+        win_button(dark, WinGlyph::Close, "Fechar", WinAction::Close),
+    ]
+    .spacing(WIN_GAP)
+    .align_y(Vertical::Center);
+    // o nome encolhe (corta) antes de empurrar os botoes para fora
+    let top = row![
+        iced::widget::image(logo()).width(26).height(26),
+        container(
+            text(autostart::APP_NAME)
+                .size(19)
+                .wrapping(text::Wrapping::None)
+        )
+        .width(Length::Fill)
+        .clip(true),
+        controls,
+    ]
+    .spacing(10)
+    .align_y(Vertical::Center);
+    let second = row![
+        pill(state),
+        space::horizontal(),
+        tip(dark, menu, "Menu", tooltip::Position::Bottom),
+    ]
+    .align_y(Vertical::Center);
+    iced::widget::mouse_area(
+        container(column![top, second].spacing(8))
+            .padding(Padding {
+                top: 12.0,
+                right: BAR_PAD,
+                bottom: 2.0,
+                left: BAR_PAD,
+            })
+            .width(Length::Fill),
+    )
+    .on_press(Message::Win(WinAction::Drag))
+    .on_double_click(Message::Win(WinAction::ToggleMaximize))
+    .into()
+}
+
+/// Medidas do cabecalho (o menu suspenso se alinha ao botao ☰).
+const BAR_PAD: f32 = 16.0;
+const WIN_BTN: f32 = 26.0;
+const WIN_GAP: f32 = 8.0;
+/// Distancia da borda direita da janela ate' a direita do botao ☰.
+const MENU_RIGHT: f32 = BAR_PAD;
+/// Raio dos cantos de cima da janela (fora de maximizada).
+const CORNER: f32 = 12.0;
+
+/// Linux: janela transparente, o app desenha o fundo com os cantos de cima
+/// arredondados. Windows: janela opaca, quem arredonda e' o Windows 11
+/// (`round_corners`; a transparencia la' depende do driver de video).
+const ROUNDED: bool = cfg!(not(windows));
+
+/// Fundo da janela: transparente onde o app desenha os cantos.
+fn app_style(dark: bool) -> iced::theme::Style {
+    let mut s = theme::iced_style(dark);
+    if ROUNDED {
+        s.background_color = Color::TRANSPARENT;
+    }
+    s
+}
+
+/// Windows 11: pede ao DWM os cantos arredondados da janela (sem a
+/// moldura do sistema ela viria quadrada). No Windows 10 nao faz nada.
+#[cfg(windows)]
+fn round_corners(id: window::Id) -> Task<Message> {
+    window::run(id, |w| {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::Graphics::Dwm::{
+            DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        };
+        let Ok(h) = w.window_handle() else {
+            return;
+        };
+        if let RawWindowHandle::Win32(h) = h.as_raw() {
+            let pref: i32 = DWMWCP_ROUND;
+            // SAFETY: HWND valido enquanto a janela existe (estamos no
+            // callback dela); o atributo e' um i32 lido na hora
+            unsafe {
+                DwmSetWindowAttribute(
+                    h.hwnd.get() as *mut core::ffi::c_void,
+                    DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                    (&pref as *const i32).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+            }
+        }
+    })
+    .discard()
+}
+
+/// Fundo dos botoes da barra: um tom acima do fundo da janela (visivel no
+/// claro e no escuro); `hot` = passando o mouse.
+fn bar_button_bg(dark: bool, hot: bool) -> Color {
+    mix(
+        pal(dark, "bg"),
+        pal(dark, "text"),
+        match (dark, hot) {
+            (true, false) => 0.10,
+            (true, true) => 0.18,
+            (false, false) => 0.07,
+            (false, true) => 0.14,
+        },
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WinGlyph {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+/// Desenho dos botoes da janela com linhas (nitidos em qualquer fonte).
+fn win_glyph<'a>(ink: Color, bg: Color, g: WinGlyph) -> Element<'a, Message> {
+    let boxed = move |size: f32, fill: Option<Color>| {
+        container(space::Space::new())
+            .width(size)
+            .height(size)
+            .style(move |_| iced::widget::container::Style {
+                background: fill.map(Background::Color),
+                border: border::width(1).color(ink),
+                ..Default::default()
+            })
+    };
+    match g {
+        WinGlyph::Minimize => container(space::Space::new())
+            .width(8)
+            .height(1)
+            .style(move |_| iced::widget::container::Style {
+                background: Some(Background::Color(ink)),
+                ..Default::default()
+            })
+            .into(),
+        WinGlyph::Maximize => boxed(8.0, None).into(),
+        // dois quadrados: o de tras aparece por cima e a direita
+        WinGlyph::Restore => iced::widget::Stack::with_children([
+            container(boxed(6.0, None))
+                .padding(Padding {
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 2.0,
+                    left: 2.0,
+                })
+                .into(),
+            container(boxed(6.0, Some(bg)))
+                .padding(Padding {
+                    top: 2.0,
+                    right: 2.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                })
+                .into(),
+        ])
+        .width(8)
+        .height(8)
+        .into(),
+        // sem cor propria: herda a do botao (branco no hover vermelho)
+        WinGlyph::Close => text("✕").size(11).into(),
+    }
+}
+
+/// Botao redondo da janela (estilo GNOME/Adwaita); o ✕ fica vermelho ao
+/// passar o mouse.
+fn win_button<'a>(
+    dark: bool,
+    g: WinGlyph,
+    hint_text: &'a str,
+    action: WinAction,
+) -> Element<'a, Message> {
+    let close = g == WinGlyph::Close;
+    let ink = pal(dark, "text");
+    let bg = bar_button_bg(dark, false);
+    let b = button(
+        container(win_glyph(ink, bg, g))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fixed(WIN_BTN))
+    .height(Length::Fixed(WIN_BTN))
+    .padding(0)
+    .on_press(Message::Win(action))
+    .style(move |_, st| {
+        use button::Status as S;
+        let hot = matches!(st, S::Hovered | S::Pressed);
+        let fill = if hot && close {
+            Color::from_rgb8(0xC4, 0x2B, 0x1C)
+        } else {
+            bar_button_bg(dark, hot)
+        };
+        button::Style {
+            background: Some(Background::Color(fill)),
+            text_color: if hot && close { Color::WHITE } else { ink },
+            border: border::rounded(999),
+            shadow: iced::Shadow::default(),
+            snap: true,
+        }
+    });
+    tip(dark, b, hint_text, tooltip::Position::Bottom)
+}
+
+/// Faixas invisiveis nas bordas e cantos: arrastar redimensiona.
+fn resize_edges<'a>() -> Vec<Element<'a, Message>> {
+    use iced::mouse::Interaction as I;
+    use iced::window::Direction as D;
+    const E: f32 = 5.0;
+    const C: f32 = 10.0;
+    let strip = |d: D, w: Length, h: Length, ax: Alignment, ay: Alignment, cur: I| {
+        container(
+            iced::widget::mouse_area(container(space::Space::new()).width(w).height(h))
+                .on_press(Message::Win(WinAction::Resize(d)))
+                .interaction(cur),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(ax)
+        .align_y(ay)
+        .into()
+    };
+    let (f, e, c) = (Length::Fill, Length::Fixed(E), Length::Fixed(C));
+    let (st, en, ce) = (Alignment::Start, Alignment::End, Alignment::Center);
+    vec![
+        strip(D::North, f, e, ce, st, I::ResizingVertically),
+        strip(D::South, f, e, ce, en, I::ResizingVertically),
+        strip(D::West, e, f, st, ce, I::ResizingHorizontally),
+        strip(D::East, e, f, en, ce, I::ResizingHorizontally),
+        strip(D::NorthWest, c, c, st, st, I::ResizingDiagonallyDown),
+        strip(D::SouthEast, c, c, en, en, I::ResizingDiagonallyDown),
+        strip(D::NorthEast, c, c, en, st, I::ResizingDiagonallyUp),
+        strip(D::SouthWest, c, c, st, en, I::ResizingDiagonallyUp),
+    ]
+}
+
+/// Conteudo abaixo da barra de titulo: a tela atual + menu e dialogos.
+fn body<'a>(state: &'a AppState) -> Element<'a, Message> {
+    let dark = state.dark();
     let base: Element<'a, Message> = match screen_of(state) {
         Screen::Editor => editor_view(state),
         Screen::Settings => settings_view(state),
@@ -1077,8 +1425,8 @@ fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
             .width(Length::Fill)
             .align_x(Alignment::End)
             .padding(Padding {
-                top: 50.0,
-                right: 16.0,
+                top: 2.0,
+                right: MENU_RIGHT,
                 bottom: 0.0,
                 left: 0.0,
             })
@@ -1148,21 +1496,6 @@ fn main_view<'a>(state: &'a AppState) -> Element<'a, Message> {
     let dark = state.dark();
     let busy = state.session.is_some();
     let mut items: Vec<Element<'a, Message>> = Vec::new();
-
-    // cabecalho: logo + titulo a esquerda; selo + ☰ a direita
-    items.push(
-        row![
-            iced::widget::image(logo()).width(28).height(28),
-            text(autostart::APP_NAME).size(19),
-            space::horizontal(),
-            pill(state),
-            icon_button(dark, "☰", "Menu", Some(Message::MenuToggled)),
-        ]
-        .spacing(10)
-        .align_y(Vertical::Center)
-        .width(Length::Fill)
-        .into(),
-    );
 
     // aviso de atualizacao (Python `update_bar`): logo apos o cabecalho.
     // "Depois" so' esconde; o "Atualizar" desabilita durante o download

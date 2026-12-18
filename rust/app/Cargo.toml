@@ -39,6 +39,7 @@ verkomvpn-service = { path = "../service-windows" }
 windows.workspace = true
 # bandeja do Windows (icone de notificacao + menu)
 tray-icon.workspace = true
+raw-window-handle.workspace = true
 # senhas: base64 do arquivo DPAPI (port de windows/secrets.py)
 base64.workspace = true
 
