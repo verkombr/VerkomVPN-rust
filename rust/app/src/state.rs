@@ -381,7 +381,7 @@ pub struct Settings {
     pub hide_on_connect: bool,
     pub check_updates: bool,
     pub show_log: bool,
-    /// Aceitar sozinho quando o certificado de um endereço mudar.
+    /// "Aceitar certificado automaticamente" quando o de um endereço mudar.
     pub cert_auto: bool,
     pub user: String,
     pub pw: String,
@@ -813,7 +813,13 @@ impl AppState {
             Message::Shots(e) => self.shots_queue.push(e),
             Message::ApplyTheme(v) => self.menu_theme(&v),
             Message::MenuSettings => self.settings_open(),
-            Message::SettingsTheme(v) => self.settings_field(|s| s.theme = v),
+            // o tema muda na hora (previa); so' grava no "Salvar"
+            Message::SettingsTheme(v) => {
+                if self.settings.is_some() {
+                    self.theme_choice = crate::theme::Choice::from_config(Some(&v));
+                }
+                self.settings_field(|s| s.theme = v);
+            }
             Message::SettingsAutostart(v) => self.settings_field(|s| s.autostart = v),
             Message::SettingsHideOnConnect(v) => self.settings_field(|s| s.hide_on_connect = v),
             Message::SettingsCheckUpdates(v) => self.settings_field(|s| s.check_updates = v),
@@ -825,7 +831,13 @@ impl AppState {
                 s.port = t.chars().filter(|c| c.is_ascii_digit()).take(5).collect();
             }),
             Message::SettingsSave => self.settings_save(),
-            Message::SettingsCancel => self.settings = None,
+            Message::SettingsCancel => {
+                // "Cancelar" desfaz a previa: volta ao tema gravado
+                self.settings = None;
+                self.theme_choice = crate::theme::Choice::from_config(
+                    self.config.data.get("theme").and_then(|v| v.as_str()),
+                );
+            }
             Message::Frame(now) => self.anims.now = now,
             Message::MenuDiagnostics => {
                 self.menu_open = false;
@@ -897,13 +909,13 @@ impl AppState {
             .unwrap_or(true)
     }
 
-    /// Aceitar sozinho certificado alterado? (desligado se nunca foi ligado)
+    /// "Aceitar certificado automaticamente"? (ligado se nunca foi mexido)
     pub fn cert_auto(&self) -> bool {
         self.config
             .data
             .get("cert_auto_accept")
             .and_then(Value::as_bool)
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
 
     /// Usuário padrão das conexões novas ("" = nenhum).
@@ -2596,7 +2608,11 @@ mod tests {
         assert!(st.menu_open);
         st.apply(Message::MenuSettings);
         assert!(!st.menu_open && st.settings.is_some());
+        // previa: muda na hora, sem gravar
         st.apply(Message::SettingsTheme("dark".into()));
+        assert_eq!(st.theme_choice, crate::theme::Choice::Dark);
+        assert!(st.config.data.get("theme").is_none());
+        // "Cancelar" volta ao anterior
         st.apply(Message::SettingsCancel);
         assert_eq!(st.theme_choice, crate::theme::Choice::System);
         st.apply(Message::MenuSettings);
@@ -2621,7 +2637,7 @@ mod tests {
         assert!(st.pref_bool("check_updates"));
         st.apply(Message::MenuSettings);
         let s = st.settings.as_ref().unwrap();
-        assert!(s.hide_on_connect && s.check_updates && !s.cert_auto);
+        assert!(s.hide_on_connect && s.check_updates && s.cert_auto);
         st.apply(Message::SettingsHideOnConnect(false));
         st.apply(Message::SettingsCheckUpdates(false));
         st.apply(Message::SettingsSave);
@@ -2696,10 +2712,10 @@ mod tests {
             .contains("reservado"));
     }
 
-    /// Certificado mudou: por padrao pergunta; com "aceitar sozinho"
-    /// ligado nas Configurações, responde sim e registra no log.
+    /// Certificado mudou: por padrao aceita sozinho e registra no log;
+    /// desligado nas Configurações, pergunta.
     #[test]
-    fn changed_cert_asks_unless_auto_accept_is_on() {
+    fn changed_cert_auto_accepts_by_default_or_asks() {
         let tmp = tempfile::tempdir().unwrap();
         let mut st = state_in(tmp.path());
         let prompt = |tx: std::sync::mpsc::Sender<bool>| CertPrompt {
@@ -2710,6 +2726,11 @@ mod tests {
                 tx.send(a).unwrap();
             }) as CertAnswer))),
         };
+        // padrao: ligado (aceita); desligado nas Configurações, pergunta
+        assert!(st.cert_auto());
+        st.apply(Message::MenuSettings);
+        st.apply(Message::SettingsCertAuto(false));
+        st.apply(Message::SettingsSave);
         let (tx, rx) = std::sync::mpsc::channel();
         st.apply(Message::ConfirmCert(prompt(tx)));
         assert!(st.cert.is_some());

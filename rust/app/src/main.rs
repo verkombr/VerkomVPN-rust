@@ -944,15 +944,16 @@ fn settings_view<'a>(state: &'a AppState) -> Element<'a, Message> {
         "Certificados",
         column![
             checkbox(s.cert_auto)
-                .label("Aceitar sozinho quando o certificado de um endereço mudar")
+                .label("Aceitar certificado automaticamente")
                 .text_size(14)
                 .on_toggle(Message::SettingsCertAuto),
             hint(
                 dark,
-                "Não recomendado. O primeiro certificado de cada endereço é \
-                 guardado; se ele mudar, o app pergunta antes de conectar, \
-                 porque isso também pode ser uma interceptação. Ligado, \
-                 a troca é aceita e só fica registrada no log."
+                "O certificado de cada endereço é guardado na primeira \
+                 conexão. Ligado, quando ele mudar (renovação do FortiGate) o \
+                 app aceita o novo e registra no log. Desligado, o app \
+                 pergunta antes de conectar — mais seguro, porque uma troca \
+                 também pode ser interceptação."
             ),
         ]
         .spacing(8),
