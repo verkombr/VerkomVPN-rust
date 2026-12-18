@@ -499,6 +499,8 @@ pub struct AppState {
     pub tray: Option<crate::tray::Tray>,
     /// Sair foi pedido: o `update` do main encerra o runtime iced.
     pub quitting: bool,
+    /// "Sair" com sessao ativa: ate' quando esperar o logout limpo.
+    pub quit_deadline: Option<std::time::Instant>,
     /// `--hidden`: a bandeja mostra a janela quando o usuario pedir.
     pub pending_show: bool,
     /// Preferencia de tema da config (`theme`: light/dark/system).
@@ -590,6 +592,7 @@ impl AppState {
             window: None,
             tray: None,
             quitting: false,
+            quit_deadline: None,
             pending_show: false,
             system_mode: iced::theme::Mode::default(),
             selected: None,
@@ -641,6 +644,7 @@ impl AppState {
             window: None,
             tray: None,
             quitting: false,
+            quit_deadline: None,
             pending_show: false,
             system_mode: iced::theme::Mode::default(),
             selected: None,
@@ -1613,20 +1617,36 @@ impl AppState {
         }
     }
 
-    /// Sair de verdade: encerra a sessao, derruba o servico da bandeja e
-    /// o `update` do main encerra o runtime iced (`quitting`).
+    /// Sair de verdade: pede o logout da sessao, derruba a bandeja e marca
+    /// `quitting`; o `update` do main encerra o PROCESSO (`quit::now`)
+    /// assim que a sessao terminar — ou em 8 s, se o logout demorar (o
+    /// servico do Windows tambem faz o logout quando o app some).
     pub fn teardown(&mut self) {
+        if self.quitting {
+            return;
+        }
         if let Some(s) = self.session.clone() {
             s.stop("Encerrado.");
+            self.quit_deadline =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(8));
         }
         if let Some(t) = self.tray.take() {
             t.shutdown();
         }
-        self.session = None;
         self.token = None;
         self.cert = None;
         self.status = "Encerrado.".into();
         self.quitting = true;
+    }
+
+    /// "Sair" pedido e nada mais a esperar (sessao encerrada ou prazo
+    /// do logout esgotado)?
+    pub fn ready_to_exit(&self) -> bool {
+        self.quitting
+            && (self.session.is_none()
+                || self
+                    .quit_deadline
+                    .is_some_and(|d| std::time::Instant::now() >= d))
     }
 
     /// Bandeja "Conectar na última" / "Conectar em <cliente>":
@@ -2843,7 +2863,8 @@ mod tests {
             novo["gateways"],
             json!(["vpn2.exemplo.gov.br:4443", "vpn3.exemplo.gov.br"])
         );
-        assert_eq!(novo["user"], json!("nova.silva"));
+        // usuario do backup nao entra (so' a conexao)
+        assert_eq!(novo["user"], json!(""));
         // "Cliente Exemplo" ja existia: continua intacto (nem o usuario)
         assert_eq!(
             st.config.data["profiles"]["Cliente Exemplo"]["user"],
@@ -2886,6 +2907,22 @@ mod tests {
             st.status
         );
         assert!(!st.config.data["profiles"].get("Novo Cliente").is_some());
+    }
+
+    /// "Sair" sem sessao: pronto para encerrar o processo na hora; uma
+    /// segunda chamada nao refaz nada.
+    #[test]
+    fn quit_without_session_is_ready_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut st = state_in(tmp.path());
+        assert!(!st.ready_to_exit());
+        st.apply(Message::TrayQuit);
+        assert!(st.quitting && st.ready_to_exit());
+        assert!(st.quit_deadline.is_none());
+        assert_eq!(st.status, "Encerrado.");
+        st.status.clear();
+        st.apply(Message::TrayQuit);
+        assert!(st.status.is_empty());
     }
 
     /// Backup com senha (cifrado): o status explica as alternativas; o

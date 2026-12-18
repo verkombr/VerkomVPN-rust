@@ -61,19 +61,10 @@ pub fn decode_text(bytes: &[u8]) -> String {
     }
 }
 
-/// O FortiClient exporta usuario cifrado ("Enc" + hex): esse nao serve.
-fn clean_user(u: &str) -> String {
-    let u = u.trim();
-    let hex = u.len() > 16 && u.starts_with("Enc") && u[3..].chars().all(|c| c.is_ascii_hexdigit());
-    if hex {
-        String::new()
-    } else {
-        u.to_string()
-    }
-}
-
-/// Conexao importada no formato da config.
-fn profile(server: &str, user: &str) -> Value {
+/// Conexao importada no formato da config: so' nome e enderecos. Usuario
+/// e senha nunca vem do FortiClient (la' ficam cifrados): cada um digita
+/// o seu no app na primeira conexao.
+fn profile(server: &str) -> Value {
     let mut p = Map::new();
     p.insert(
         "gateways".into(),
@@ -84,7 +75,7 @@ fn profile(server: &str, user: &str) -> Value {
                 .collect(),
         ),
     );
-    p.insert("user".into(), Value::String(clean_user(user)));
+    p.insert("user".into(), Value::String(String::new()));
     Value::Object(p)
 }
 
@@ -100,7 +91,7 @@ where
     for (n, srv) in pairs {
         let (n, srv) = (n.as_ref().trim(), srv.as_ref().trim());
         if !n.is_empty() && !srv.is_empty() {
-            out.insert(n.to_string(), profile(srv, ""));
+            out.insert(n.to_string(), profile(srv));
         }
     }
     out
@@ -170,14 +161,13 @@ pub fn parse_backup_bytes(bytes: &[u8]) -> Result<Map<String, Value>, String> {
 
 /// Le o backup XML exportado pelo FortiClient.
 ///
-/// Devolve `{nome: {"gateways": [...], "user": ...}}`. Senhas do backup sao
+/// Devolve `{nome: {"gateways": [...], "user": ""}}`. Usuario e senha do backup sao
 /// ignoradas (vem cifradas pelo FortiClient).
 pub fn parse_forticlient_backup(text: &str) -> Map<String, Value> {
     #[derive(Default)]
     struct Conn {
         name: String,
         server: String,
-        user: String,
     }
 
     let mut profiles = Map::new();
@@ -189,7 +179,7 @@ pub fn parse_forticlient_backup(text: &str) -> Map<String, Value> {
     let commit = |cur: &Option<Conn>, profiles: &mut Map<String, Value>| {
         if let Some(c) = cur {
             if !c.name.trim().is_empty() && !c.server.trim().is_empty() {
-                profiles.insert(c.name.trim().to_string(), profile(&c.server, &c.user));
+                profiles.insert(c.name.trim().to_string(), profile(&c.server));
             }
         }
     };
@@ -218,7 +208,6 @@ pub fn parse_forticlient_backup(text: &str) -> Map<String, Value> {
                     match field {
                         "name" => c.name.push_str(&e.unescape().unwrap_or_default()),
                         "server" => c.server.push_str(&e.unescape().unwrap_or_default()),
-                        "username" => c.user.push_str(&e.unescape().unwrap_or_default()),
                         _ => {}
                     }
                 }
@@ -296,7 +285,7 @@ mod tests {
     }
 
     #[test]
-    fn encrypted_username_is_dropped() {
+    fn username_is_never_imported() {
         let xml = r#"<forticlient_configuration><vpn><sslvpn><connections>
             <connection><name>C</name><server>vpn.c.com</server>
             <username>Enc9b4e1aae22c65e638aed4e47fbd2252</username></connection>
@@ -354,7 +343,7 @@ mod tests {
             imported["Cliente A"],
             json!({
                 "gateways": ["vpn1.a.com:10443", "vpn2.a.com:10443"],
-                "user": "joao"
+                "user": ""
             })
         );
         assert_eq!(imported["Cliente B"]["user"], "");

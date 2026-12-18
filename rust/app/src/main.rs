@@ -24,6 +24,7 @@ mod loop_;
 mod e2e_windows;
 mod fcreg;
 mod pw;
+mod quit;
 #[cfg(not(windows))]
 mod secrets;
 mod shots;
@@ -112,8 +113,8 @@ fn show_window(state: &mut AppState) -> Task<Message> {
 /// como abrir de novo: entao encerra o app.
 fn close_window(state: &mut AppState, id: window::Id) -> Task<Message> {
     if state.tray.is_none() {
+        // o `update` encerra o processo assim que o logout terminar
         state.teardown();
-        return iced::exit();
     }
     state.window = None;
     window::close(id)
@@ -172,18 +173,22 @@ fn update(state: &mut AppState, message: Message) -> Task<Message> {
         );
     }
     if let Some(id) = hide_on_close {
-        // fechar = fechar a janela (o app segue na bandeja); mas se "Sair"
-        // veio no mesmo ciclo, o runtime encerra de vez
-        if state.quitting {
-            return iced::exit();
+        // fechar = fechar a janela (o app segue na bandeja)
+        if !state.quitting {
+            return close_window(state, id);
         }
-        return close_window(state, id);
     }
     if state.quitting {
-        // "Sair" da bandeja: encerra a janela e o app (runtime::exit
-        // funciona mesmo com a janela escondida / sem id)
-        state.quitting = false;
-        return iced::exit();
+        // "Sair": o processo termina de verdade (antes so' o runtime do
+        // iced, e no Windows o processo ficava vivo). Com sessao, espera o
+        // logout (ate' 8 s) com a janela ja' fechada.
+        if state.ready_to_exit() {
+            quit::now();
+        }
+        if let Some(id) = state.window.take() {
+            return window::close(id);
+        }
+        return Task::none();
     }
     if let Some(text) = state.pending_clipboard.take() {
         // "Copiar diagnóstico" (Python `_copy_diagnostics`): grava na
@@ -1552,6 +1557,7 @@ fn menu_column<'a>(state: &'a AppState) -> iced::widget::Column<'a, Message> {
         menu_row(dark, "Copiar diagnóstico".into(), Message::MenuDiagnostics),
         container(iced::widget::rule::horizontal(1.0)).padding([4, 6]),
         menu_row(dark, about, Message::MenuAbout),
+        menu_row(dark, "Sair".into(), Message::TrayQuit),
     ]
     .spacing(1)
 }
